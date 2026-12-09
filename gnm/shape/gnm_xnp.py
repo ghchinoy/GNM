@@ -21,6 +21,7 @@ import collections
 from collections.abc import Mapping, Sequence
 import copy
 import dataclasses
+import enum
 import functools
 from typing import Any, Self
 
@@ -29,6 +30,7 @@ from etils import enp
 from gnm.shape import gnm_base
 from gnm.shape import gnm_common
 from gnm.shape import gnm_data_schema
+from gnm.shape import gnm_deformation_rig
 from gnm.shape import gnm_landmarks
 from gnm.shape import gnm_typing
 from gnm.shape import gnm_udim
@@ -40,6 +42,37 @@ enpt = gnm_typing.enpt
 
 _NONZERO_THRESHOLD = 1e-4
 _EPSILON = 1e-8
+
+# Temporary: first GNM major version whose joint rotations are bone-aligned,
+# used until `rotation_frame` is stored directly in model `.npz` files.
+FIRST_BONE_ALIGNED_MAJOR_VERSION = 4
+
+
+class JointRotationFrame(enum.StrEnum):
+  """Coordinate frame in which GNM joint rotations are expressed."""
+
+  WORLD_ALIGNED = 'world_aligned'
+  BONE_ALIGNED = 'bone_aligned'
+
+
+def _collapsed_weights_for_model(
+    rig: gnm_deformation_rig.DeformationRig,
+) -> enpt.FloatArray['J V']:
+  """Returns the collapsed (J, V) weights of `rig` to store on a model.
+
+  The weights of a rig without helper joints are returned as stored. Weights
+  summed over helper rows are a new array, which on PyTorch is detached from
+  the autograd graph: `copy.deepcopy` accepts only tensors that are graph
+  leaves, so a model holding the summed weights of a rig whose weights require
+  grad could not be deep-copied.
+
+  Args:
+    rig: Deformation rig whose weights are collapsed.
+  """
+  collapsed = rig.collapsed_skinning_weights()
+  if rig.has_helper_joints and enp.lazy.is_torch(collapsed):
+    return collapsed.detach()
+  return collapsed
 
 
 @dataclasses.dataclass(frozen=False, kw_only=True, init=False)
@@ -58,6 +91,7 @@ class GNM(gnm_base.GNMBase):
   Shape dimensions are denoted:
   * V: Number of vertices.
   * J: Number of joints.
+  * D: Number of deformation joints (J control joints plus any helper joints).
   * I: Identity basis dimensionality.
   * E: Expression basis dimensionality.
   * Q: The number of quads in the mesh topology.
@@ -91,10 +125,16 @@ class GNM(gnm_base.GNMBase):
     pose_correctives_regressor: Matrix for pose correctives, (9*J, 3*V).
     bone_aligned_template_joint_orientations: The bone-aligned rotations for
       each joint, (J, 3, 3). If they do not exist in the GNM npz, they are set
-      to the identity matrix. Note that these are not used to compute the GNM
-      joint and vertex positions.
+      to the identity matrix. Used to convert joint rotations when
+      `rotation_frame` is `JointRotationFrame.BONE_ALIGNED`.
+    rotation_frame: The `JointRotationFrame` in which posing methods interpret
+      input rotations: `BONE_ALIGNED` for GNM version >= v4 and `WORLD_ALIGNED`
+      otherwise.
     vertex_groups: The weights in each vertex group, (G, V).
     vertex_group_names: The name of each vertex group, (G,).
+    deformation_rig: Optional `DeformationRig` describing the D skinning joints
+      of the model when helper joints are present. When `None`, the model skins
+      directly with `skinning_weights` over the J control joints.
     joint_connections: The joint connections of the GNM rig.
     joint_children_indices: A dictionary that contains the joint indices of the
       children of each joint.
@@ -137,6 +177,7 @@ class GNM(gnm_base.GNMBase):
   bone_aligned_template_joint_orientations: enpt.FloatArray
   vertex_groups: enpt.FloatArray
   vertex_group_names: Sequence[str]
+  deformation_rig: gnm_deformation_rig.DeformationRig | None
 
   def __init__(self, *args: Any, **kwargs: Any) -> None:
     del args, kwargs
@@ -202,6 +243,16 @@ class GNM(gnm_base.GNMBase):
     def as_original(val):
       return val
 
+    def as_deformation_rig(value):
+      if value is not None and not isinstance(
+          value, gnm_deformation_rig.DeformationRig
+      ):
+        raise TypeError(
+            'deformation_rig must be a DeformationRig or None, got'
+            f' {type(value).__name__}.'
+        )
+      return value
+
     field_converters = {
         'version': as_original,
         'variant': as_original,
@@ -226,6 +277,7 @@ class GNM(gnm_base.GNMBase):
         'bone_aligned_template_joint_orientations': as_float_array,
         'vertex_groups': as_float_array,
         'vertex_group_names': as_original,
+        'deformation_rig': as_deformation_rig,
     }
 
     for field_name, converter in field_converters.items():
@@ -251,15 +303,89 @@ class GNM(gnm_base.GNMBase):
     instance.__post_init__()
     return instance
 
+  def _validate_deformation_rig(
+      self, rig: gnm_deformation_rig.DeformationRig
+  ) -> None:
+    """Checks that `rig` matches the model's joints, backend, and vertices."""
+    rig.validate_for_model(
+        joint_names=self.joint_names,
+        num_vertices=self.num_vertices,
+        xnp=self._get_np_module(),
+    )
+
+  def set_deformation_rig(
+      self, rig: gnm_deformation_rig.DeformationRig | None
+  ) -> None:
+    """Validates and attaches a deformation rig, or clears it when `None`.
+
+    When `rig` has helper joints, stores `rig` in `self.deformation_rig` and
+    updates `self.skinning_weights` to `rig.collapsed_skinning_weights()`. When
+    `rig` has no helper joints, clears `self.deformation_rig` to `None` and
+    stores `rig.skinning_weights` directly. When `rig` is `None`, clears
+    `self.deformation_rig` to `None`, refreshing `self.skinning_weights` from
+    the previous rig if one was attached.
+
+    The rig that is validated is `rig`, or the attached `self.deformation_rig`
+    when `rig` is `None`, because a rig assigned to the field directly was never
+    checked against the model.
+
+    On PyTorch, `skinning_weights` collapsed from helper joints is stored
+    detached from the autograd graph, so that the model can be deep-copied when
+    the weights of the rig require grad. Posing reads the weights of the
+    attached rig and still differentiates them.
+
+    On failure, `self` is left unchanged.
+
+    Args:
+      rig: Deformation rig to attach, or `None` to remove helper joints.
+
+    Raises:
+      ValueError: If the control joint names of the validated rig differ from
+        `self.joint_names`, if its `skinning_weights` shape does not equal
+        `(num_deformation_joints, self.num_vertices)` for its number of
+        deformation joints, or if `rig` has no helper joints but carries twist
+        drivers.
+      TypeError: If the `skinning_weights` of the validated rig is not an array
+        on this model's backend.
+    """
+    if rig is None:
+      if self.deformation_rig is not None:
+        self._validate_deformation_rig(self.deformation_rig)
+        collapsed = _collapsed_weights_for_model(self.deformation_rig)
+        # Assign `skinning_weights` before `deformation_rig` on every path: on
+        # PyTorch, `skinning_weights` is a `torch.nn.Module` buffer and rejects
+        # non-tensors with `TypeError`, so this keeps `self` unchanged on error.
+        self.skinning_weights = collapsed
+        self.deformation_rig = None
+      return
+    self._validate_deformation_rig(rig)
+    if rig.has_helper_joints:
+      collapsed = _collapsed_weights_for_model(rig)
+      self.skinning_weights = collapsed
+      self.deformation_rig = rig
+      return
+    if (rig.twist_driver_indices != gnm_deformation_rig.NO_TWIST_DRIVER).any():
+      raise ValueError(
+          'A deformation_rig without helper joints must not have twist drivers:'
+          ' the model clears deformation_rig and keeps only skinning_weights.'
+      )
+    self.skinning_weights = rig.skinning_weights
+    self.deformation_rig = None
+
   def to_numpy_data_dict(self) -> dict[str, Any]:
     """Returns a dictionary of the GNM data represented as NumPy arrays.
 
     All values are copies, so modifying the returned dict (or a GNM created from
     it with `from_gnm()`) never affects this instance, and vice versa.
+
+    When `self.deformation_rig` is `None`, `'deformation_rig'` is omitted so the
+    returned dict can be passed directly to `np.savez` without pickling `None`.
     """
     data_dict = {}
     for field in dataclasses.fields(self):
       val = getattr(self, field.name)
+      if field.name == 'deformation_rig' and val is None:
+        continue
       if enp.lazy.is_array(val):
         # Convert JAX, PyTorch or TF tensors to numpy. `Tensor.numpy()` may
         # share memory with the tensor, and NumPy arrays are the instance's own
@@ -332,8 +458,10 @@ class GNM(gnm_base.GNMBase):
         be used.
       expression: Expression coefficients, ([A1, ..., An], E). If None, zeros
         will be used.
-      rotations: Joint rotations in axis-angle format, ([A1, ..., An], J, 3). If
-        None, zeros will be used.
+      rotations: Joint rotations in axis-angle format, ([A1, ..., An], J, 3).
+        Interpreted as bone-aligned when `rotation_frame` is
+        `JointRotationFrame.BONE_ALIGNED` (GNM version >= v4) and world-aligned
+        otherwise. If None, zeros will be used.
       translation: Root-joint translation, ([A1, ..., An], 3). If None, zeros
         will be used.
 
@@ -407,8 +535,10 @@ class GNM(gnm_base.GNMBase):
         be used.
       expression: Expression coefficients, ([A1, ..., An], E). If None, zeros
         will be used.
-      rotations: Joint rotations in axis-angle format, ([A1, ..., An], J, 3). If
-        None, zeros will be used.
+      rotations: Joint rotations in axis-angle format, ([A1, ..., An], J, 3).
+        Interpreted as bone-aligned when `rotation_frame` is
+        `JointRotationFrame.BONE_ALIGNED` (GNM version >= v4) and world-aligned
+        otherwise. If None, zeros will be used.
       translation: Root-joint translation, ([A1, ..., An], 3). If None, zeros
         will be used.
 
@@ -450,13 +580,20 @@ class GNM(gnm_base.GNMBase):
       vertices: The vertices in the bind pose, ([A1, ..., An], V, 3).
       joints: The joints in the bind pose, ([A1, ..., An], J, 3).
       rotations: GNM joint rotations in axis-angle format, ([A1, ..., An], J,
-        3).
+        3). Interpreted as bone-aligned when `rotation_frame` is
+        `JointRotationFrame.BONE_ALIGNED` (GNM version >= v4) and world-aligned
+        otherwise.
       translation: GNM root translation, ([A1, ..., An], 3).
 
     Returns:
       The posed vertices after applying linear blend skinning about the input
       joints, ([A1, ..., An], V, 3).
     """
+    if self.rotation_frame is JointRotationFrame.BONE_ALIGNED:
+      # Checking the shape first keeps a size-1 joint axis from broadcasting
+      # silently in the conversion.
+      self._check_parameter_shapes(rotations=rotations)
+      rotations = self.bone_aligned_to_world_aligned_rotations(rotations)
     return gnm_common.linear_blend_skinning(
         local_vertices=vertices,
         joint_positions=joints,
@@ -475,8 +612,8 @@ class GNM(gnm_base.GNMBase):
 
   @property
   def num_joints(self) -> int:
-    """The number of joints in the skeleton J."""
-    return self.skinning_weights.shape[0]
+    """The number of control joints in the skeleton J."""
+    return len(self.joint_names)
 
   @property
   def identity_dim(self) -> int:
@@ -487,6 +624,18 @@ class GNM(gnm_base.GNMBase):
   def expression_dim(self) -> int:
     """The dimensionality of the linear expression basis E."""
     return self.expression_basis.shape[0]
+
+  @property
+  def rotation_frame(self) -> JointRotationFrame:
+    """Coordinate frame in which posing methods interpret input rotations.
+
+    Models of GNM major version >= `FIRST_BONE_ALIGNED_MAJOR_VERSION` (v4)
+    use `JointRotationFrame.BONE_ALIGNED`; earlier major versions use
+    `JointRotationFrame.WORLD_ALIGNED`.
+    """
+    if int(self.major_version.value) >= FIRST_BONE_ALIGNED_MAJOR_VERSION:
+      return JointRotationFrame.BONE_ALIGNED
+    return JointRotationFrame.WORLD_ALIGNED
 
   @functools.cached_property
   def edge_list(self) -> npt.NDArray[np.integer]:
@@ -639,10 +788,18 @@ class GNM(gnm_base.GNMBase):
 
     Args:
       rotations: Joint rotations in axis-angle format, ([A1, ..., An], J, 3).
+        Interpreted as bone-aligned when `rotation_frame` is
+        `JointRotationFrame.BONE_ALIGNED` (GNM version >= v4) and world-aligned
+        otherwise.
 
     Returns:
       Pose correctives as vertex offsets, ([A1, ..., An], V, 3).
     """
+    if self.rotation_frame is JointRotationFrame.BONE_ALIGNED:
+      # Checking the shape first keeps a size-1 joint axis from broadcasting
+      # silently in the conversion.
+      self._check_parameter_shapes(rotations=rotations)
+      rotations = self.bone_aligned_to_world_aligned_rotations(rotations)
     return gnm_common.compute_pose_correctives(
         rotations,
         self.pose_correctives_regressor,
@@ -663,11 +820,22 @@ class GNM(gnm_base.GNMBase):
     Args:
       joints: Joint locations in the bind pose, ([A1, ..., An], J, 3).
       rotations: Per-joint rotations as axis-angle, ([A1, ..., An], J, 3).
+        Interpreted as bone-aligned when `rotation_frame` is
+        `JointRotationFrame.BONE_ALIGNED` (GNM version >= v4) and world-aligned
+        otherwise.
       translation: The translation of the root joint, ([A1, ..., An], 3).
 
     Returns:
-      Local-to-world transforms of each joint, ([A1, ..., An], J, 4, 4).
+      World-space skinning transforms of each joint, ([A1, ..., An], J, 4, 4).
+      The 3x3 rotation blocks are always world-aligned (`R_world`, the identity
+      at rest), regardless of `rotation_frame`. Use `get_posed_joint_transforms`
+      for bone-aligned joint frames.
     """
+    if self.rotation_frame is JointRotationFrame.BONE_ALIGNED:
+      # Checking the shape first keeps a size-1 joint axis from broadcasting
+      # silently in the conversion.
+      self._check_parameter_shapes(rotations=rotations)
+      rotations = self.bone_aligned_to_world_aligned_rotations(rotations)
     return gnm_common.joint_transforms_world(
         joints, rotations, translation, self.joint_parent_indices
     )
@@ -679,15 +847,23 @@ class GNM(gnm_base.GNMBase):
       rotations: enpt.FloatArray['A1 ... An J 3'],
       translation: enpt.FloatArray['A1 ... An 3'],
   ) -> enpt.FloatArray['A1 ... An J 4 4']:
-    """Gets the world-space transforms of each joint, ([A1, ..., An], J, 4, 4).
+    """Gets the posed transforms of each joint, ([A1, ..., An], J, 4, 4).
 
     Args:
       identity: Identity coefficients, ([A1, ..., An], I).
-      rotations: Joint rotations, ([A1, ..., An], J, 3).
+      rotations: Joint rotations in axis-angle format, ([A1, ..., An], J, 3).
+        Interpreted as bone-aligned when `rotation_frame` is
+        `JointRotationFrame.BONE_ALIGNED` (GNM version >= v4) and world-aligned
+        otherwise.
       translation: Root-joint translation, ([A1, ..., An], 3).
 
     Returns:
-      Local-to-world joint transformations, ([A1, ..., An], J, 4, 4).
+      Posed joint transformations, ([A1, ..., An], J, 4, 4). When
+      `rotation_frame` is `JointRotationFrame.BONE_ALIGNED` (GNM version >= v4)
+      and `bone_aligned_template_joint_orientations` is set, the 3x3 rotation
+      block of each joint transform is right-multiplied by its template bone
+      orientation (`R_world @ B_j`); otherwise returns the world-space skinning
+      transforms of `joint_transforms_world`.
     """
     self._check_parameter_shapes(
         identity=identity, rotations=rotations, translation=translation
@@ -695,11 +871,93 @@ class GNM(gnm_base.GNMBase):
     _check_batch_dims(
         identity=identity, rotations=rotations, translation=translation
     )
-    return self.joint_transforms_world(
+    # `joint_transforms_world` converts bone-aligned `rotations` itself and
+    # returns world-aligned rotation blocks.
+    world_transforms = self.joint_transforms_world(
         joints=self.joint_positions_bind_pose(identity),
         rotations=rotations,
         translation=translation,
     )
+    orientations = self.bone_aligned_template_joint_orientations
+    if (
+        self.rotation_frame is not JointRotationFrame.BONE_ALIGNED
+        or orientations is None
+    ):
+      return world_transforms
+    # Use the array module of the transforms rather than the one of the model,
+    # so that a NumPy model also handles JAX and TensorFlow inputs.
+    xnp = enp.get_np_module(world_transforms)
+    if enp.get_np_module(orientations) is not xnp:
+      orientations = xnp.asarray(orientations)
+    if orientations.dtype != world_transforms.dtype:
+      orientations = enp.compat.astype(orientations, world_transforms.dtype)
+    bone_aligned_rotations = world_transforms[..., :3, :3] @ orientations
+    top_rows = xnp.concatenate(
+        [bone_aligned_rotations, world_transforms[..., :3, 3:4]], axis=-1
+    )
+    return xnp.concatenate([top_rows, world_transforms[..., 3:4, :]], axis=-2)
+
+  def bone_aligned_to_world_aligned_rotations(
+      self, rotations: enpt.FloatArray['... J 3']
+  ) -> enpt.FloatArray['... J 3']:
+    """Converts bone-aligned axis-angle rotations to world-aligned space.
+
+    Given a rotation matrix B (B is orthogonal in SO(3) with det(B)=1) and an
+    axis-angle vector r_bone (in R^3) defined in the bone frame,
+    (r_world = B @ r_bone) is equivalent to (R_world = B @ R_bone @ B^T), where
+    R_bone is the rotation matrix corresponding to r_bone.
+
+    Args:
+      rotations: Axis-angle rotation vectors in bone-aligned space, shape (...,
+        J, 3).
+
+    Returns:
+      Axis-angle rotation vectors in world-aligned space, shape (..., J, 3).
+      Returns `rotations` unchanged if
+      `bone_aligned_template_joint_orientations` is `None`. On a NumPy `GNM`,
+      JAX and TensorFlow inputs are computed on the input's backend, preserving
+      backend arrays, tracing, and gradients.
+    """
+    return self._convert_rotation_frame(rotations, 'jmn,...jn->...jm')
+
+  def world_aligned_to_bone_aligned_rotations(
+      self, rotations: enpt.FloatArray['... J 3']
+  ) -> enpt.FloatArray['... J 3']:
+    """Converts world-aligned axis-angle rotations to bone-aligned space.
+
+    This is the inverse of `bone_aligned_to_world_aligned_rotations`. Because B
+    is in SO(3), its inverse equals its transpose, so (r_bone = B^T @ r_world).
+
+    Args:
+      rotations: Axis-angle rotation vectors in world-aligned space, shape (...,
+        J, 3).
+
+    Returns:
+      Axis-angle rotation vectors in bone-aligned space, shape (..., J, 3).
+      Returns `rotations` unchanged if
+      `bone_aligned_template_joint_orientations` is `None`. On a NumPy `GNM`,
+      JAX and TensorFlow inputs are computed on the input's backend, preserving
+      backend arrays, tracing, and gradients.
+    """
+    return self._convert_rotation_frame(rotations, 'jnm,...jn->...jm')
+
+  def _convert_rotation_frame(
+      self, rotations: enpt.FloatArray['... J 3'], subscripts: str
+  ) -> enpt.FloatArray['... J 3']:
+    """Applies per-joint orientation matrices to axis-angle rotations."""
+    orientations = self.bone_aligned_template_joint_orientations
+    if orientations is None:
+      return rotations
+    xnp = self._get_np_module()
+    if enp.lazy.is_np_xnp(xnp) and (
+        enp.lazy.is_jax(rotations) or enp.lazy.is_tf(rotations)
+    ):
+      xnp = enp.lazy.get_xnp(rotations)
+    if enp.lazy.is_tf_xnp(xnp):
+      tf = enp.lazy.tf
+      orientations = tf.cast(orientations, dtype=rotations.dtype)
+      return tf.einsum(subscripts, orientations, rotations)
+    return xnp.einsum(subscripts, orientations, rotations)
 
   def vertex_group(self, name: str) -> npt.NDArray[np.floating]:
     """Returns the scalar value of each vertex in the vertex group, (V,).
