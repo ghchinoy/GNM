@@ -16,16 +16,35 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import copy
 import dataclasses
+import itertools
+import types
 import typing
+from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
+from etils import enp
+from gnm import gnm_specs
+from gnm.shape import gnm_common
+from gnm.shape import gnm_data_loader
 from gnm.shape import gnm_data_schema
+from gnm.shape import gnm_deformation_rig
+from gnm.shape import gnm_jax
+from gnm.shape import gnm_landmarks
 from gnm.shape import gnm_numpy
+from gnm.shape import gnm_pytorch
+from gnm.shape import gnm_tensorflow
 from gnm.shape import gnm_testing_factory_mixins
 from gnm.shape import gnm_xnp
 from gnm.shape.data.versions import gnm_test_catalog
+import jax
+import jax.numpy as jnp
 import numpy as np
+import numpy.typing as npt
+import tensorflow as tf
 
 _TEST_MAJOR_VERSION = gnm_numpy.GNMMajorVersion(
     gnm_test_catalog.MAINTAINED_MAJOR_VERSIONS[-1].removeprefix('v')
@@ -37,6 +56,161 @@ class PlaceholderGNM(
     gnm_numpy.GNM,
 ):
   """Concrete GNM subclass with testing factory methods."""
+
+
+class _PlaceholderJaxGNM(
+    gnm_testing_factory_mixins.GNMTestingFactoryMethodsMixin,
+    gnm_jax.GNM,
+):
+  """JAX GNM subclass with testing factory methods."""
+
+
+class _PlaceholderTensorFlowGNM(
+    gnm_testing_factory_mixins.GNMTestingFactoryMethodsMixin,
+    gnm_tensorflow.GNM,
+):
+  """TensorFlow GNM subclass with testing factory methods."""
+
+
+class _PlaceholderPyTorchGNM(
+    gnm_testing_factory_mixins.GNMTestingFactoryMethodsMixin,
+    gnm_pytorch.GNM,
+):
+  """PyTorch GNM subclass with testing factory methods."""
+
+
+class _BoneAlignedMixin:
+  """Mixin that enables bone-aligned joint rotations on a placeholder GNM."""
+
+  @property
+  def rotation_frame(self) -> gnm_xnp.JointRotationFrame:
+    return gnm_xnp.JointRotationFrame.BONE_ALIGNED
+
+
+class _WorldAlignedMixin:
+  """Mixin that keeps a placeholder GNM on world-aligned joint rotations."""
+
+  @property
+  def rotation_frame(self) -> gnm_xnp.JointRotationFrame:
+    return gnm_xnp.JointRotationFrame.WORLD_ALIGNED
+
+
+class _BoneAlignedNumPyGNM(_BoneAlignedMixin, PlaceholderGNM):
+  """Bone-aligned NumPy placeholder GNM."""
+
+
+class _BoneAlignedJaxGNM(_BoneAlignedMixin, _PlaceholderJaxGNM):
+  """Bone-aligned JAX placeholder GNM."""
+
+
+class _BoneAlignedTensorFlowGNM(_BoneAlignedMixin, _PlaceholderTensorFlowGNM):
+  """Bone-aligned TensorFlow placeholder GNM."""
+
+
+class _BoneAlignedPyTorchGNM(_BoneAlignedMixin, _PlaceholderPyTorchGNM):
+  """Bone-aligned PyTorch placeholder GNM."""
+
+
+class _WorldAlignedNumPyGNM(_WorldAlignedMixin, PlaceholderGNM):
+  """World-aligned NumPy placeholder GNM."""
+
+
+class _WorldAlignedJaxGNM(_WorldAlignedMixin, _PlaceholderJaxGNM):
+  """World-aligned JAX placeholder GNM."""
+
+
+class _WorldAlignedTensorFlowGNM(_WorldAlignedMixin, _PlaceholderTensorFlowGNM):
+  """World-aligned TensorFlow placeholder GNM."""
+
+
+class _WorldAlignedPyTorchGNM(_WorldAlignedMixin, _PlaceholderPyTorchGNM):
+  """World-aligned PyTorch placeholder GNM."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _FakeMajorVersion:
+  """Minimal stand-in carrying a major-version string value."""
+
+  value: str
+
+
+_PlaceholderGNMClass = type[
+    PlaceholderGNM
+    | _PlaceholderJaxGNM
+    | _PlaceholderTensorFlowGNM
+    | _PlaceholderPyTorchGNM
+]
+
+_PLACEHOLDER_BACKENDS: tuple[tuple[str, _PlaceholderGNMClass], ...] = (
+    ('numpy', PlaceholderGNM),
+    ('jax', _PlaceholderJaxGNM),
+    ('tensorflow', _PlaceholderTensorFlowGNM),
+    ('pytorch', _PlaceholderPyTorchGNM),
+)
+
+# Each backend as (name, world-aligned class, bone-aligned class).
+_BONE_ALIGNED_BACKEND_PAIRS: tuple[
+    tuple[str, _PlaceholderGNMClass, _PlaceholderGNMClass], ...
+] = (
+    ('numpy', _WorldAlignedNumPyGNM, _BoneAlignedNumPyGNM),
+    ('jax', _WorldAlignedJaxGNM, _BoneAlignedJaxGNM),
+    ('tensorflow', _WorldAlignedTensorFlowGNM, _BoneAlignedTensorFlowGNM),
+    ('pytorch', _WorldAlignedPyTorchGNM, _BoneAlignedPyTorchGNM),
+)
+
+_BONE_ALIGNED_BACKENDS: tuple[tuple[str, _PlaceholderGNMClass], ...] = (
+    ('numpy', _BoneAlignedNumPyGNM),
+    ('jax', _BoneAlignedJaxGNM),
+    ('tensorflow', _BoneAlignedTensorFlowGNM),
+    ('pytorch', _BoneAlignedPyTorchGNM),
+)
+
+_WORLD_ALIGNED_BACKENDS: tuple[tuple[str, _PlaceholderGNMClass], ...] = (
+    ('numpy', _WorldAlignedNumPyGNM),
+    ('jax', _WorldAlignedJaxGNM),
+    ('tensorflow', _WorldAlignedTensorFlowGNM),
+    ('pytorch', _WorldAlignedPyTorchGNM),
+)
+
+# `rotations` shapes whose last dimensions are not (3, 3), for 3-joint models.
+# The size-1 joint axis of (1, 3) would broadcast silently in `einsum`.
+_INVALID_ROTATIONS_SHAPES = ((1, 3), (4, 3), (3, 4), (3,))
+
+_SAMPLE_ROTATIONS = (
+    (0.25, -0.1, 0.05),
+    (0.1, 0.35, -0.2),
+    (-0.15, 0.2, 0.4),
+)
+_SAMPLE_TRANSLATION = (0.1, -0.2, 0.3)
+
+
+def _hand_calculated_orientations() -> npt.NDArray[np.float32]:
+  """Returns three 90-degree SO(3) joint orientation matrices (Z, X, Y)."""
+  return np.array(
+      [
+          [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+          [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+          [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+      ],
+      dtype=np.float32,
+  )
+
+
+def _make_oriented_placeholder(
+    placeholder_class: _PlaceholderGNMClass,
+    orientations: npt.NDArray[np.float32] | None,
+) -> gnm_xnp.GNM:
+  """Builds a three-joint placeholder GNM with the given joint orientations."""
+  return placeholder_class.from_placeholder(
+      template_joint_positions=np.zeros((3, 3), dtype=np.float32),
+      joint_identity_basis=np.zeros((1, 3, 3), dtype=np.float32),
+      joint_names=['root', 'spine', 'arm'],
+      joint_parent_indices=np.array([0, 0, 1], dtype=np.int32),
+      skinning_weights=np.array([[1.0], [0.0], [0.0]], dtype=np.float32),
+      joint_regressor=np.zeros((3, 1), dtype=np.float32),
+      pose_correctives_regressor=np.zeros((3 * 9, 3), dtype=np.float32),
+      bone_aligned_template_joint_orientations=orientations,
+  )
 
 
 class GNMXnpTest(absltest.TestCase):
@@ -104,6 +278,2131 @@ class GNMXnpTest(absltest.TestCase):
       PlaceholderGNM.from_placeholder(
           major_version=_TEST_MAJOR_VERSION,
           extra_field='invalid',
+      )
+
+
+class NumJointsTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_num_joints_uses_joint_names_when_weights_have_extra_rows(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = placeholder_class.from_placeholder(
+        major_version=_TEST_MAJOR_VERSION,
+        template_joint_positions=np.zeros((2, 3), dtype=np.float32),
+        joint_identity_basis=np.zeros((1, 2, 3), dtype=np.float32),
+        joint_names=['root', 'child'],
+        joint_parent_indices=np.array([0, 0], dtype=np.int32),
+        skinning_weights=np.zeros((5, 1), dtype=np.float32),
+        joint_regressor=np.zeros((2, 1), dtype=np.float32),
+        pose_correctives_regressor=np.zeros((2 * 9, 3), dtype=np.float32),
+        bone_aligned_template_joint_orientations=np.tile(
+            np.eye(3, dtype=np.float32), (2, 1, 1)
+        ),
+    )
+    xnp = gnm.xnp
+    identity = xnp.zeros((1,), dtype=xnp.float32)
+    rotations = xnp.zeros((2, 3), dtype=xnp.float32)
+    translation = xnp.zeros((3,), dtype=xnp.float32)
+
+    self.assertEqual(gnm.num_joints, 2)
+    np.testing.assert_array_equal(
+        gnm.joint_connections, np.array([[0, 1]], dtype=np.int32)
+    )
+    self.assertEqual(
+        gnm.get_posed_joint_transforms(identity, rotations, translation).shape,
+        (2, 4, 4),
+    )
+    self.assertEqual(gnm.compute_pose_correctives(rotations).shape, (1, 3))
+
+
+class RotationFrameConversionTest(parameterized.TestCase):
+
+  @parameterized.product(
+      placeholder_class=(
+          PlaceholderGNM,
+          _PlaceholderJaxGNM,
+          _PlaceholderTensorFlowGNM,
+          _PlaceholderPyTorchGNM,
+      ),
+      shape=((3, 3), (2, 3, 3)),
+  )
+  def test_conversions_are_inverses(
+      self,
+      placeholder_class: _PlaceholderGNMClass,
+      shape: tuple[int, ...],
+  ):
+    gnm = _make_oriented_placeholder(
+        placeholder_class, _hand_calculated_orientations()
+    )
+    generator = np.random.default_rng(seed=0)
+    bone_aligned_numpy = generator.normal(scale=0.4, size=shape).astype(
+        np.float32
+    )
+    bone_aligned = gnm.xnp.asarray(bone_aligned_numpy, dtype=gnm.xnp.float32)
+
+    world_aligned = gnm.bone_aligned_to_world_aligned_rotations(bone_aligned)
+    round_tripped = gnm.world_aligned_to_bone_aligned_rotations(world_aligned)
+
+    self.assertFalse(
+        np.allclose(np.asarray(world_aligned), bone_aligned_numpy, atol=1e-3)
+    )
+    np.testing.assert_allclose(
+        np.asarray(round_tripped), bone_aligned_numpy, atol=1e-6
+    )
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_identity_orientations_are_noop(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    identity_orientations = np.tile(np.eye(3, dtype=np.float32), (3, 1, 1))
+    gnm = _make_oriented_placeholder(placeholder_class, identity_orientations)
+    rotations_numpy = np.array(
+        [[0.1, -0.2, 0.3], [-0.4, 0.5, -0.6], [0.7, 0.0, -0.1]],
+        dtype=np.float32,
+    )
+    rotations = gnm.xnp.asarray(rotations_numpy, dtype=gnm.xnp.float32)
+
+    world_aligned = gnm.bone_aligned_to_world_aligned_rotations(rotations)
+    bone_aligned = gnm.world_aligned_to_bone_aligned_rotations(rotations)
+
+    np.testing.assert_allclose(
+        np.asarray(world_aligned), rotations_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_aligned), rotations_numpy, atol=1e-6
+    )
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_none_orientations_return_input_unchanged(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_oriented_placeholder(placeholder_class, orientations=None)
+    rotations = gnm.xnp.asarray(
+        np.array(
+            [[0.1, -0.2, 0.3], [0.4, 0.5, 0.6], [-0.7, 0.8, 0.9]],
+            dtype=np.float32,
+        ),
+        dtype=gnm.xnp.float32,
+    )
+
+    self.assertIs(
+        gnm.bone_aligned_to_world_aligned_rotations(rotations), rotations
+    )
+    self.assertIs(
+        gnm.world_aligned_to_bone_aligned_rotations(rotations), rotations
+    )
+
+  def test_numpy_model_preserves_jax_backend_and_gradients(self):
+    orientations = _hand_calculated_orientations()
+    numpy_gnm = _make_oriented_placeholder(PlaceholderGNM, orientations)
+    generator = np.random.default_rng(seed=1)
+    bone_aligned_numpy = generator.normal(scale=0.4, size=(2, 3, 3)).astype(
+        np.float32
+    )
+    weights_numpy = generator.normal(size=(2, 3, 3)).astype(np.float32)
+    expected_world_numpy = numpy_gnm.bone_aligned_to_world_aligned_rotations(
+        bone_aligned_numpy
+    )
+    expected_bone_numpy = numpy_gnm.world_aligned_to_bone_aligned_rotations(
+        expected_world_numpy
+    )
+    bone_aligned_jax = jnp.asarray(bone_aligned_numpy)
+    weights_jax = jnp.asarray(weights_numpy)
+
+    world_aligned_jax = numpy_gnm.bone_aligned_to_world_aligned_rotations(
+        bone_aligned_jax
+    )
+    round_tripped_jax = numpy_gnm.world_aligned_to_bone_aligned_rotations(
+        world_aligned_jax
+    )
+    self.assertIsInstance(world_aligned_jax, jax.Array)
+    self.assertIsInstance(round_tripped_jax, jax.Array)
+    np.testing.assert_allclose(
+        np.asarray(world_aligned_jax), expected_world_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(round_tripped_jax), expected_bone_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(round_tripped_jax), bone_aligned_numpy, atol=1e-6
+    )
+
+    jitted_world = jax.jit(numpy_gnm.bone_aligned_to_world_aligned_rotations)(
+        bone_aligned_jax
+    )
+    jitted_bone = jax.jit(numpy_gnm.world_aligned_to_bone_aligned_rotations)(
+        jitted_world
+    )
+    self.assertIsInstance(jitted_world, jax.Array)
+    self.assertIsInstance(jitted_bone, jax.Array)
+    np.testing.assert_allclose(
+        np.asarray(jitted_world), expected_world_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(jitted_bone), expected_bone_numpy, atol=1e-6
+    )
+
+    bone_gradient = jax.grad(
+        lambda rotations: jnp.sum(
+            numpy_gnm.bone_aligned_to_world_aligned_rotations(rotations)
+            * weights_jax
+        )
+    )(bone_aligned_jax)
+    world_gradient = jax.grad(
+        lambda rotations: jnp.sum(
+            numpy_gnm.world_aligned_to_bone_aligned_rotations(rotations)
+            * weights_jax
+        )
+    )(world_aligned_jax)
+    expected_bone_gradient = np.einsum(
+        'jnm,...jn->...jm', orientations, weights_numpy
+    )
+    expected_world_gradient = np.einsum(
+        'jmn,...jn->...jm', orientations, weights_numpy
+    )
+    self.assertTrue(np.all(np.isfinite(np.asarray(bone_gradient))))
+    self.assertTrue(np.all(np.isfinite(np.asarray(world_gradient))))
+    np.testing.assert_allclose(
+        np.asarray(bone_gradient), expected_bone_gradient, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(world_gradient), expected_world_gradient, atol=1e-6
+    )
+
+    unoriented_gnm = _make_oriented_placeholder(
+        PlaceholderGNM, orientations=None
+    )
+    self.assertIs(
+        unoriented_gnm.bone_aligned_to_world_aligned_rotations(
+            bone_aligned_jax
+        ),
+        bone_aligned_jax,
+    )
+    self.assertIs(
+        unoriented_gnm.world_aligned_to_bone_aligned_rotations(
+            bone_aligned_jax
+        ),
+        bone_aligned_jax,
+    )
+
+  def test_numpy_model_preserves_tensorflow_backend_and_gradients(self):
+    orientations = _hand_calculated_orientations()
+    num_joints = orientations.shape[0]
+    numpy_gnm = _make_oriented_placeholder(PlaceholderGNM, orientations)
+    generator = np.random.default_rng(seed=2)
+    bone_aligned_numpy = generator.normal(
+        scale=0.4, size=(2, num_joints, 3)
+    ).astype(np.float32)
+    weights_numpy = generator.normal(size=(2, num_joints, 3)).astype(np.float32)
+    expected_world_numpy = numpy_gnm.bone_aligned_to_world_aligned_rotations(
+        bone_aligned_numpy
+    )
+    expected_bone_numpy = numpy_gnm.world_aligned_to_bone_aligned_rotations(
+        expected_world_numpy
+    )
+    bone_aligned_tensorflow = tf.constant(bone_aligned_numpy)
+    weights_tensorflow = tf.constant(weights_numpy)
+
+    world_aligned_tensorflow = (
+        numpy_gnm.bone_aligned_to_world_aligned_rotations(
+            bone_aligned_tensorflow
+        )
+    )
+    round_tripped_tensorflow = (
+        numpy_gnm.world_aligned_to_bone_aligned_rotations(
+            world_aligned_tensorflow
+        )
+    )
+    self.assertIsInstance(world_aligned_tensorflow, tf.Tensor)
+    self.assertIsInstance(round_tripped_tensorflow, tf.Tensor)
+    np.testing.assert_allclose(
+        world_aligned_tensorflow.numpy(), expected_world_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        round_tripped_tensorflow.numpy(), expected_bone_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        round_tripped_tensorflow.numpy(), bone_aligned_numpy, atol=1e-6
+    )
+
+    signature = [tf.TensorSpec(shape=(None, num_joints, 3), dtype=tf.float32)]
+    traced_to_world = tf.function(
+        numpy_gnm.bone_aligned_to_world_aligned_rotations,
+        input_signature=signature,
+    )
+    traced_to_bone = tf.function(
+        numpy_gnm.world_aligned_to_bone_aligned_rotations,
+        input_signature=signature,
+    )
+    traced_world = traced_to_world(bone_aligned_tensorflow)
+    traced_bone = traced_to_bone(traced_world)
+    self.assertIsInstance(traced_world, tf.Tensor)
+    self.assertIsInstance(traced_bone, tf.Tensor)
+    np.testing.assert_allclose(
+        traced_world.numpy(), expected_world_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        traced_bone.numpy(), expected_bone_numpy, atol=1e-6
+    )
+
+    with tf.GradientTape(persistent=True) as tape:
+      tape.watch(bone_aligned_tensorflow)
+      tape.watch(world_aligned_tensorflow)
+      world_loss = tf.reduce_sum(
+          numpy_gnm.bone_aligned_to_world_aligned_rotations(
+              bone_aligned_tensorflow
+          )
+          * weights_tensorflow
+      )
+      bone_loss = tf.reduce_sum(
+          numpy_gnm.world_aligned_to_bone_aligned_rotations(
+              world_aligned_tensorflow
+          )
+          * weights_tensorflow
+      )
+    bone_gradient = tape.gradient(world_loss, bone_aligned_tensorflow)
+    world_gradient = tape.gradient(bone_loss, world_aligned_tensorflow)
+    del tape
+    expected_bone_gradient = np.einsum(
+        'jnm,...jn->...jm', orientations, weights_numpy
+    )
+    expected_world_gradient = np.einsum(
+        'jmn,...jn->...jm', orientations, weights_numpy
+    )
+    self.assertIsNotNone(bone_gradient)
+    self.assertIsNotNone(world_gradient)
+    np.testing.assert_allclose(
+        bone_gradient.numpy(), expected_bone_gradient, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        world_gradient.numpy(), expected_world_gradient, atol=1e-6
+    )
+
+    bone_aligned_float64 = tf.constant(bone_aligned_numpy, dtype=tf.float64)
+    world_aligned_float64 = numpy_gnm.bone_aligned_to_world_aligned_rotations(
+        bone_aligned_float64
+    )
+    recovered_float64 = numpy_gnm.world_aligned_to_bone_aligned_rotations(
+        world_aligned_float64
+    )
+    self.assertEqual(world_aligned_float64.dtype, tf.float64)
+    self.assertEqual(recovered_float64.dtype, tf.float64)
+    np.testing.assert_allclose(
+        recovered_float64.numpy(), bone_aligned_float64.numpy(), atol=1e-12
+    )
+
+    bone_aligned_variable = tf.Variable(bone_aligned_numpy)
+    with tf.GradientTape() as variable_tape:
+      variable_world = numpy_gnm.bone_aligned_to_world_aligned_rotations(
+          bone_aligned_variable
+      )
+      variable_loss = tf.reduce_sum(variable_world * weights_tensorflow)
+    variable_gradient = variable_tape.gradient(
+        variable_loss, bone_aligned_variable
+    )
+    self.assertIsInstance(variable_world, tf.Tensor)
+    self.assertIsNotNone(variable_gradient)
+    np.testing.assert_allclose(
+        variable_world.numpy(), expected_world_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        variable_gradient.numpy(), expected_bone_gradient, atol=1e-6
+    )
+
+    unoriented_gnm = _make_oriented_placeholder(
+        PlaceholderGNM, orientations=None
+    )
+    self.assertIs(
+        unoriented_gnm.bone_aligned_to_world_aligned_rotations(
+            bone_aligned_tensorflow
+        ),
+        bone_aligned_tensorflow,
+    )
+    self.assertIs(
+        unoriented_gnm.world_aligned_to_bone_aligned_rotations(
+            bone_aligned_tensorflow
+        ),
+        bone_aligned_tensorflow,
+    )
+
+  def test_numpy_model_preserves_numpy_float64_and_list_inputs(self):
+    numpy_gnm = _make_oriented_placeholder(
+        PlaceholderGNM, _hand_calculated_orientations()
+    )
+    bone_aligned_float64 = np.array(
+        [[0.3, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, -0.5]],
+        dtype=np.float64,
+    )
+    expected_world_float64 = np.array(
+        [[0.0, 0.3, 0.0], [0.0, 0.0, 0.4], [-0.5, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+
+    world_aligned_float64 = numpy_gnm.bone_aligned_to_world_aligned_rotations(
+        bone_aligned_float64
+    )
+    recovered_float64 = numpy_gnm.world_aligned_to_bone_aligned_rotations(
+        world_aligned_float64
+    )
+    self.assertIsInstance(world_aligned_float64, np.ndarray)
+    self.assertIsInstance(recovered_float64, np.ndarray)
+    self.assertEqual(world_aligned_float64.dtype, np.float64)
+    self.assertEqual(recovered_float64.dtype, np.float64)
+    np.testing.assert_allclose(
+        world_aligned_float64, expected_world_float64, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        recovered_float64, bone_aligned_float64, atol=1e-12
+    )
+
+    world_from_list = numpy_gnm.bone_aligned_to_world_aligned_rotations(
+        bone_aligned_float64.tolist()
+    )
+    bone_from_list = numpy_gnm.world_aligned_to_bone_aligned_rotations(
+        expected_world_float64.tolist()
+    )
+    self.assertIsInstance(world_from_list, np.ndarray)
+    self.assertIsInstance(bone_from_list, np.ndarray)
+    np.testing.assert_allclose(
+        world_from_list, world_aligned_float64, atol=1e-12
+    )
+    np.testing.assert_allclose(bone_from_list, recovered_float64, atol=1e-12)
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_conversions_match_hand_calculated_values(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_oriented_placeholder(
+        placeholder_class, _hand_calculated_orientations()
+    )
+    bone_aligned_numpy = np.array(
+        [[0.3, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, -0.5]],
+        dtype=np.float32,
+    )
+    expected_world_numpy = np.array(
+        [[0.0, 0.3, 0.0], [0.0, 0.0, 0.4], [-0.5, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    bone_aligned = gnm.xnp.asarray(bone_aligned_numpy, dtype=gnm.xnp.float32)
+
+    world_aligned = gnm.bone_aligned_to_world_aligned_rotations(bone_aligned)
+    recovered_bone = gnm.world_aligned_to_bone_aligned_rotations(world_aligned)
+
+    np.testing.assert_allclose(
+        np.asarray(world_aligned), expected_world_numpy, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(recovered_bone), bone_aligned_numpy, atol=1e-6
+    )
+
+  def test_tensorflow_casts_orientations_to_input_dtype(self):
+    gnm = _make_oriented_placeholder(
+        _PlaceholderTensorFlowGNM, _hand_calculated_orientations()
+    )
+    bone_aligned = tf.constant(
+        [[0.3, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, -0.5]],
+        dtype=tf.float64,
+    )
+    expected_world = np.array(
+        [[0.0, 0.3, 0.0], [0.0, 0.0, 0.4], [-0.5, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+
+    world_aligned = gnm.bone_aligned_to_world_aligned_rotations(bone_aligned)
+    recovered_bone = gnm.world_aligned_to_bone_aligned_rotations(world_aligned)
+
+    self.assertEqual(world_aligned.dtype, tf.float64)
+    self.assertEqual(recovered_bone.dtype, tf.float64)
+    np.testing.assert_allclose(
+        world_aligned.numpy(), expected_world, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        recovered_bone.numpy(), bone_aligned.numpy(), atol=1e-12
+    )
+
+
+def _make_bone_aligned_model(
+    placeholder_class: _PlaceholderGNMClass,
+    orientations: npt.NDArray[np.float32] | None = None,
+    *,
+    with_orientations: bool = True,
+) -> gnm_xnp.GNM:
+  """Builds a 3-joint, 5-vertex placeholder GNM with non-trivial geometry."""
+  generator = np.random.default_rng(seed=7)
+  resolved_orientations = (
+      _hand_calculated_orientations()
+      if with_orientations and orientations is None
+      else orientations
+  )
+  return placeholder_class.from_placeholder(
+      template_vertex_positions=np.array(
+          [
+              [0.0, 0.0, 0.0],
+              [1.0, 0.0, 0.0],
+              [1.0, 1.0, 0.0],
+              [0.0, 1.0, 0.0],
+              [2.0, 0.5, 0.5],
+          ],
+          dtype=np.float32,
+      ),
+      template_joint_positions=np.array(
+          [[0.0, 0.0, 0.0], [0.0, 0.5, 0.0], [1.0, 0.5, 0.0]],
+          dtype=np.float32,
+      ),
+      vertex_identity_basis=generator.normal(scale=0.1, size=(1, 5, 3)).astype(
+          np.float32
+      ),
+      joint_identity_basis=generator.normal(scale=0.1, size=(1, 3, 3)).astype(
+          np.float32
+      ),
+      expression_basis=generator.normal(scale=0.1, size=(1, 5, 3)).astype(
+          np.float32
+      ),
+      joint_names=['root', 'spine', 'arm'],
+      joint_parent_indices=np.array([0, 0, 1], dtype=np.int32),
+      skinning_weights=np.array(
+          [
+              [1.0, 0.5, 0.2, 0.8, 0.1],
+              [0.0, 0.5, 0.3, 0.2, 0.2],
+              [0.0, 0.0, 0.5, 0.0, 0.7],
+          ],
+          dtype=np.float32,
+      ),
+      quads=np.array([[0, 1, 2, 3], [1, 4, 2, 0]], dtype=np.int32),
+      triangles=np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32),
+      quad_uvs=np.full((2, 4, 2), 0.25, dtype=np.float32),
+      triangle_uvs=np.full((2, 3, 2), 0.25, dtype=np.float32),
+      mirror_indices=np.arange(5, dtype=np.int32),
+      joint_regressor=np.zeros((3, 5), dtype=np.float32),
+      pose_correctives_regressor=generator.normal(
+          scale=0.2, size=(3 * 9, 5 * 3)
+      ).astype(np.float32),
+      bone_aligned_template_joint_orientations=resolved_orientations,
+      vertex_groups=np.ones((1, 5), dtype=np.float32),
+  )
+
+
+class BoneAlignedRotationsTest(parameterized.TestCase):
+
+  @parameterized.product(version_tag=gnm_test_catalog.MAINTAINED_MAJOR_VERSIONS)
+  def test_rotation_frame_of_maintained_versions_follows_threshold(
+      self, version_tag: str
+  ):
+    major_version = gnm_specs.GNMMajorVersion(version_tag.removeprefix('v'))
+    gnm = PlaceholderGNM.from_placeholder(
+        version=gnm_data_loader.major_to_newest_full_version(major_version)
+    )
+    expected = (
+        gnm_xnp.JointRotationFrame.BONE_ALIGNED
+        if int(major_version.value) >= gnm_xnp.FIRST_BONE_ALIGNED_MAJOR_VERSION
+        else gnm_xnp.JointRotationFrame.WORLD_ALIGNED
+    )
+    self.assertIs(gnm.rotation_frame, expected)
+
+  @parameterized.named_parameters(
+      ('below_threshold', -1, gnm_xnp.JointRotationFrame.WORLD_ALIGNED),
+      ('at_threshold', 0, gnm_xnp.JointRotationFrame.BONE_ALIGNED),
+      ('above_threshold', 1, gnm_xnp.JointRotationFrame.BONE_ALIGNED),
+  )
+  def test_rotation_frame_tracks_major_version_threshold(
+      self, offset: int, expected: gnm_xnp.JointRotationFrame
+  ):
+    major_version = gnm_xnp.FIRST_BONE_ALIGNED_MAJOR_VERSION + offset
+    gnm = PlaceholderGNM.from_placeholder()
+    with mock.patch.object(
+        PlaceholderGNM,
+        'major_version',
+        new_callable=mock.PropertyMock,
+        return_value=_FakeMajorVersion(str(major_version)),
+    ):
+      self.assertIs(gnm.rotation_frame, expected)
+
+  def test_first_bone_aligned_major_version_matches_documented_threshold(self):
+    # The docstrings state the threshold as `GNM version >= v4`.
+    self.assertEqual(4, gnm_xnp.FIRST_BONE_ALIGNED_MAJOR_VERSION)
+
+  @parameterized.named_parameters(
+      ('numpy', gnm_numpy),
+      ('jax', gnm_jax),
+      ('tensorflow', gnm_tensorflow),
+      ('pytorch', gnm_pytorch),
+  )
+  def test_backend_modules_reexport_joint_rotation_frame(
+      self, backend_module: types.ModuleType
+  ):
+    self.assertIs(
+        backend_module.JointRotationFrame, gnm_xnp.JointRotationFrame
+    )
+
+  def test_joint_rotation_frame_members_equal_their_string_values(self):
+    self.assertEqual('world_aligned', gnm_xnp.JointRotationFrame.WORLD_ALIGNED)
+    self.assertEqual('bone_aligned', gnm_xnp.JointRotationFrame.BONE_ALIGNED)
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKEND_PAIRS)
+  def test_call_and_pose_correctives_match_world_path_with_converted_rotations(
+      self,
+      world_class: _PlaceholderGNMClass,
+      bone_class: _PlaceholderGNMClass,
+  ):
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    identity = xnp.asarray([0.4], dtype=xnp.float32)
+    expression = xnp.asarray([-0.3], dtype=xnp.float32)
+    bone_rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+    world_rotations = gnm_bone.bone_aligned_to_world_aligned_rotations(
+        bone_rotations
+    )
+
+    bone_correctives = gnm_bone.compute_pose_correctives(bone_rotations)
+    expected_correctives = gnm_world.compute_pose_correctives(world_rotations)
+    unconverted_correctives = gnm_world.compute_pose_correctives(bone_rotations)
+    np.testing.assert_allclose(
+        np.asarray(bone_correctives),
+        np.asarray(expected_correctives),
+        atol=1e-5,
+    )
+    self.assertFalse(
+        np.allclose(
+            np.asarray(bone_correctives),
+            np.asarray(unconverted_correctives),
+            atol=1e-3,
+        )
+    )
+
+    bone_vertices = gnm_bone(identity, expression, bone_rotations, translation)
+    expected_vertices = gnm_world(
+        identity, expression, world_rotations, translation
+    )
+    unconverted_vertices = gnm_world(
+        identity, expression, bone_rotations, translation
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices), np.asarray(expected_vertices), atol=1e-5
+    )
+    self.assertFalse(
+        np.allclose(
+            np.asarray(bone_vertices),
+            np.asarray(unconverted_vertices),
+            atol=1e-3,
+        )
+    )
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKEND_PAIRS)
+  def test_vertices_and_landmarks_match_world_path_with_converted_rotations(
+      self,
+      world_class: _PlaceholderGNMClass,
+      bone_class: _PlaceholderGNMClass,
+  ):
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    bone_rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    world_rotations = gnm_bone.bone_aligned_to_world_aligned_rotations(
+        bone_rotations
+    )
+    landmarks_config = gnm_landmarks.LandmarksConfiguration(
+        indices=np.array([[0, 1, 2], [2, 3, 4]], dtype=np.int32),
+        weights=np.array(
+            [[0.5, 0.3, 0.2], [0.25, 0.5, 0.25]], dtype=np.float32
+        ),
+    )
+
+    with mock.patch.object(
+        gnm_landmarks,
+        'load_landmarks',
+        autospec=True,
+        return_value=landmarks_config,
+    ):
+      bone_vertices, bone_landmarks = gnm_bone.vertices_and_landmarks(
+          gnm_landmarks.GNMLandmarksType.HEAD_SPARSE_68,
+          rotations=bone_rotations,
+      )
+      expected_vertices, expected_landmarks = gnm_world.vertices_and_landmarks(
+          gnm_landmarks.GNMLandmarksType.HEAD_SPARSE_68,
+          rotations=world_rotations,
+      )
+
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices), np.asarray(expected_vertices), atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_landmarks), np.asarray(expected_landmarks), atol=1e-5
+    )
+
+  @parameterized.product(
+      backend_pair=_BONE_ALIGNED_BACKEND_PAIRS,
+      batch_shape=((), (2,)),
+  )
+  def test_get_posed_joint_transforms_returns_r_times_orientations(
+      self,
+      backend_pair: tuple[str, _PlaceholderGNMClass, _PlaceholderGNMClass],
+      batch_shape: tuple[int, ...],
+  ):
+    _, world_class, bone_class = backend_pair
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    generator = np.random.default_rng(seed=11)
+    identity = xnp.asarray(
+        generator.normal(scale=0.3, size=(*batch_shape, 1)).astype(np.float32),
+        dtype=xnp.float32,
+    )
+    bone_rotations = xnp.asarray(
+        generator.normal(scale=0.3, size=(*batch_shape, 3, 3)).astype(
+            np.float32
+        ),
+        dtype=xnp.float32,
+    )
+    translation = xnp.asarray(
+        generator.normal(scale=0.2, size=(*batch_shape, 3)).astype(np.float32),
+        dtype=xnp.float32,
+    )
+    world_rotations = gnm_bone.bone_aligned_to_world_aligned_rotations(
+        bone_rotations
+    )
+
+    bone_transforms = np.asarray(
+        gnm_bone.get_posed_joint_transforms(
+            identity, bone_rotations, translation
+        )
+    )
+    world_transforms = np.asarray(
+        gnm_world.get_posed_joint_transforms(
+            identity, world_rotations, translation
+        )
+    )
+    orientations = _hand_calculated_orientations()
+
+    expected_rotations = world_transforms[..., :3, :3] @ orientations
+    np.testing.assert_allclose(
+        bone_transforms[..., :3, :3], expected_rotations, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        bone_transforms[..., :3, 3], world_transforms[..., :3, 3], atol=1e-5
+    )
+    np.testing.assert_allclose(
+        bone_transforms[..., 3, :], world_transforms[..., 3, :], atol=1e-6
+    )
+    self.assertFalse(
+        np.allclose(
+            bone_transforms[..., :3, :3],
+            world_transforms[..., :3, :3],
+            atol=1e-3,
+        )
+    )
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKEND_PAIRS)
+  def test_get_posed_joint_transforms_none_orientations_matches_world_path(
+      self,
+      world_class: _PlaceholderGNMClass,
+      bone_class: _PlaceholderGNMClass,
+  ):
+    gnm_world = _make_bone_aligned_model(
+        world_class, orientations=None, with_orientations=False
+    )
+    gnm_bone = _make_bone_aligned_model(
+        bone_class, orientations=None, with_orientations=False
+    )
+    xnp = gnm_bone.xnp
+    identity = xnp.asarray([0.2], dtype=xnp.float32)
+    rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    np.testing.assert_allclose(
+        np.asarray(
+            gnm_bone.get_posed_joint_transforms(
+                identity, rotations, translation
+            )
+        ),
+        np.asarray(
+            gnm_world.get_posed_joint_transforms(
+                identity, rotations, translation
+            )
+        ),
+        atol=1e-6,
+    )
+
+  @parameterized.product(
+      backend_pair=_BONE_ALIGNED_BACKEND_PAIRS,
+      method_name=('vertex_positions_world', 'apply_linear_blend_skinning'),
+  )
+  def test_skinning_methods_match_world_path_with_converted_rotations(
+      self,
+      backend_pair: tuple[str, _PlaceholderGNMClass, _PlaceholderGNMClass],
+      method_name: str,
+  ):
+    _, world_class, bone_class = backend_pair
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    bone_rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    world_rotations = gnm_bone.bone_aligned_to_world_aligned_rotations(
+        bone_rotations
+    )
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    bone_vertices = getattr(gnm_bone, method_name)(
+        gnm_bone.template_vertex_positions,
+        gnm_bone.template_joint_positions,
+        bone_rotations,
+        translation,
+    )
+    expected_vertices = getattr(gnm_world, method_name)(
+        gnm_world.template_vertex_positions,
+        gnm_world.template_joint_positions,
+        world_rotations,
+        translation,
+    )
+    unconverted_vertices = getattr(gnm_world, method_name)(
+        gnm_world.template_vertex_positions,
+        gnm_world.template_joint_positions,
+        bone_rotations,
+        translation,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices), np.asarray(expected_vertices), atol=1e-5
+    )
+    self.assertFalse(
+        np.allclose(
+            np.asarray(bone_vertices),
+            np.asarray(unconverted_vertices),
+            atol=1e-3,
+        )
+    )
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKEND_PAIRS)
+  def test_joint_transforms_world_converts_input_and_keeps_world_output(
+      self,
+      world_class: _PlaceholderGNMClass,
+      bone_class: _PlaceholderGNMClass,
+  ):
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    bone_rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    world_rotations = gnm_bone.bone_aligned_to_world_aligned_rotations(
+        bone_rotations
+    )
+    zero_rotations = xnp.zeros((3, 3), dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    bone_transforms = np.asarray(
+        gnm_bone.joint_transforms_world(
+            gnm_bone.template_joint_positions, bone_rotations, translation
+        )
+    )
+    expected_transforms = np.asarray(
+        gnm_world.joint_transforms_world(
+            gnm_world.template_joint_positions, world_rotations, translation
+        )
+    )
+    unconverted_transforms = np.asarray(
+        gnm_world.joint_transforms_world(
+            gnm_world.template_joint_positions, bone_rotations, translation
+        )
+    )
+    rest_transforms = np.asarray(
+        gnm_bone.joint_transforms_world(
+            gnm_bone.template_joint_positions, zero_rotations, translation
+        )
+    )
+
+    np.testing.assert_allclose(bone_transforms, expected_transforms, atol=1e-5)
+    self.assertFalse(
+        np.allclose(
+            bone_transforms[..., :3, :3],
+            unconverted_transforms[..., :3, :3],
+            atol=1e-3,
+        )
+    )
+    np.testing.assert_allclose(
+        rest_transforms[..., :3, :3],
+        np.tile(np.eye(3, dtype=np.float32), (3, 1, 1)),
+        atol=1e-6,
+    )
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKENDS)
+  def test_get_posed_joint_transforms_right_multiplies_joint_transforms_world(
+      self, bone_class: _PlaceholderGNMClass
+  ):
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    identity = xnp.asarray([0.2], dtype=xnp.float32)
+    bone_rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    posed_transforms = np.asarray(
+        gnm_bone.get_posed_joint_transforms(
+            identity, bone_rotations, translation
+        )
+    )
+    world_transforms = np.asarray(
+        gnm_bone.joint_transforms_world(
+            gnm_bone.joint_positions_bind_pose(identity),
+            bone_rotations,
+            translation,
+        )
+    )
+
+    np.testing.assert_allclose(
+        posed_transforms[..., :3, :3],
+        world_transforms[..., :3, :3] @ _hand_calculated_orientations(),
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        posed_transforms[..., :3, 3], world_transforms[..., :3, 3], atol=1e-6
+    )
+    np.testing.assert_allclose(
+        posed_transforms[..., 3, :], world_transforms[..., 3, :], atol=1e-6
+    )
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKENDS)
+  def test_staged_forward_pass_matches_call_on_bone_aligned_model(
+      self, bone_class: _PlaceholderGNMClass
+  ):
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    identity = xnp.asarray([0.4], dtype=xnp.float32)
+    expression = xnp.asarray([-0.3], dtype=xnp.float32)
+    bone_rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    bind_pose_vertices = gnm_bone.vertex_positions_bind_pose(
+        identity, expression
+    ) + gnm_bone.compute_pose_correctives(bone_rotations)
+    staged_vertices = gnm_bone.vertex_positions_world(
+        bind_pose_vertices,
+        gnm_bone.joint_positions_bind_pose(identity),
+        bone_rotations,
+        translation,
+    )
+    expected_vertices = gnm_bone(
+        identity, expression, bone_rotations, translation
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(staged_vertices), np.asarray(expected_vertices), atol=1e-6
+    )
+
+  @parameterized.product(
+      backend=_BONE_ALIGNED_BACKENDS,
+      rotations_shape=_INVALID_ROTATIONS_SHAPES,
+  )
+  def test_vertex_positions_world_rejects_invalid_bone_aligned_rotations(
+      self,
+      backend: tuple[str, _PlaceholderGNMClass],
+      rotations_shape: tuple[int, ...],
+  ):
+    _, bone_class = backend
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    rotations = xnp.zeros(rotations_shape, dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    with self.assertRaisesRegex(
+        gnm_bone._shape_error_type, 'rotations shape mismatch'
+    ):
+      gnm_bone.vertex_positions_world(
+          gnm_bone.template_vertex_positions,
+          gnm_bone.template_joint_positions,
+          rotations,
+          translation,
+      )
+
+  @parameterized.product(
+      backend=_BONE_ALIGNED_BACKENDS,
+      rotations_shape=_INVALID_ROTATIONS_SHAPES,
+  )
+  def test_joint_transforms_world_rejects_invalid_bone_aligned_rotations(
+      self,
+      backend: tuple[str, _PlaceholderGNMClass],
+      rotations_shape: tuple[int, ...],
+  ):
+    _, bone_class = backend
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    rotations = xnp.zeros(rotations_shape, dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    with self.assertRaisesRegex(
+        gnm_bone._shape_error_type, 'rotations shape mismatch'
+    ):
+      gnm_bone.joint_transforms_world(
+          gnm_bone.template_joint_positions, rotations, translation
+      )
+
+  @parameterized.product(
+      backend=_BONE_ALIGNED_BACKENDS,
+      rotations_shape=_INVALID_ROTATIONS_SHAPES,
+  )
+  def test_compute_pose_correctives_rejects_invalid_bone_aligned_rotations(
+      self,
+      backend: tuple[str, _PlaceholderGNMClass],
+      rotations_shape: tuple[int, ...],
+  ):
+    _, bone_class = backend
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    rotations = gnm_bone.xnp.zeros(rotations_shape, dtype=gnm_bone.xnp.float32)
+
+    with self.assertRaisesRegex(
+        gnm_bone._shape_error_type, 'rotations shape mismatch'
+    ):
+      gnm_bone.compute_pose_correctives(rotations)
+
+  @parameterized.product(
+      backend=_BONE_ALIGNED_BACKENDS,
+      rotations_shape=_INVALID_ROTATIONS_SHAPES,
+  )
+  def test_get_posed_joint_transforms_checks_shapes_before_conversion(
+      self,
+      backend: tuple[str, _PlaceholderGNMClass],
+      rotations_shape: tuple[int, ...],
+  ):
+    _, bone_class = backend
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    identity = xnp.zeros((1,), dtype=xnp.float32)
+    rotations = xnp.zeros(rotations_shape, dtype=xnp.float32)
+    translation = xnp.zeros((3,), dtype=xnp.float32)
+
+    with self.assertRaisesRegex(
+        gnm_bone._shape_error_type, 'rotations shape mismatch'
+    ):
+      gnm_bone.get_posed_joint_transforms(identity, rotations, translation)
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKENDS)
+  def test_get_posed_joint_transforms_checks_batch_dims_before_conversion(
+      self, bone_class: _PlaceholderGNMClass
+  ):
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    identity = xnp.zeros((1,), dtype=xnp.float32)
+    batched_rotations = xnp.zeros((2, 3, 3), dtype=xnp.float32)
+    translation = xnp.zeros((3,), dtype=xnp.float32)
+
+    with mock.patch.object(
+        bone_class, 'bone_aligned_to_world_aligned_rotations', autospec=True
+    ) as mock_convert:
+      with self.assertRaisesRegex(ValueError, 'Mismatched batch dimensions'):
+        gnm_bone.get_posed_joint_transforms(
+            identity, batched_rotations, translation
+        )
+
+    mock_convert.assert_not_called()
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKEND_PAIRS)
+  def test_call_without_rotations_matches_world_path_and_zero_rotations(
+      self,
+      world_class: _PlaceholderGNMClass,
+      bone_class: _PlaceholderGNMClass,
+  ):
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    xnp = gnm_bone.xnp
+    identity = xnp.asarray([0.4], dtype=xnp.float32)
+    expression = xnp.asarray([-0.3], dtype=xnp.float32)
+    zero_rotations = xnp.zeros((3, 3), dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    bone_vertices = gnm_bone(
+        identity=identity, expression=expression, translation=translation
+    )
+    world_vertices = gnm_world(
+        identity=identity, expression=expression, translation=translation
+    )
+    zero_rotation_vertices = gnm_bone(
+        identity=identity,
+        expression=expression,
+        rotations=zero_rotations,
+        translation=translation,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices), np.asarray(world_vertices), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices),
+        np.asarray(zero_rotation_vertices),
+        atol=1e-6,
+    )
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKEND_PAIRS)
+  def test_vertices_and_landmarks_without_rotations_match_world_path(
+      self,
+      world_class: _PlaceholderGNMClass,
+      bone_class: _PlaceholderGNMClass,
+  ):
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    zero_rotations = gnm_bone.xnp.zeros((3, 3), dtype=gnm_bone.xnp.float32)
+    landmarks_config = gnm_landmarks.LandmarksConfiguration(
+        indices=np.array([[0, 1, 2], [2, 3, 4]], dtype=np.int32),
+        weights=np.array(
+            [[0.5, 0.3, 0.2], [0.25, 0.5, 0.25]], dtype=np.float32
+        ),
+    )
+
+    with mock.patch.object(
+        gnm_landmarks,
+        'load_landmarks',
+        autospec=True,
+        return_value=landmarks_config,
+    ):
+      bone_vertices, bone_landmarks = gnm_bone.vertices_and_landmarks(
+          gnm_landmarks.GNMLandmarksType.HEAD_SPARSE_68
+      )
+      world_vertices, world_landmarks = gnm_world.vertices_and_landmarks(
+          gnm_landmarks.GNMLandmarksType.HEAD_SPARSE_68
+      )
+      zero_rotation_vertices, zero_rotation_landmarks = (
+          gnm_bone.vertices_and_landmarks(
+              gnm_landmarks.GNMLandmarksType.HEAD_SPARSE_68,
+              rotations=zero_rotations,
+          )
+      )
+
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices), np.asarray(world_vertices), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_landmarks), np.asarray(world_landmarks), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices),
+        np.asarray(zero_rotation_vertices),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_landmarks),
+        np.asarray(zero_rotation_landmarks),
+        atol=1e-6,
+    )
+
+  @parameterized.named_parameters(*_WORLD_ALIGNED_BACKENDS)
+  def test_world_aligned_model_ignores_orientations(
+      self, world_class: _PlaceholderGNMClass
+  ):
+    gnm_oriented = _make_bone_aligned_model(world_class)
+    gnm_unoriented = _make_bone_aligned_model(
+        world_class,
+        orientations=np.tile(np.eye(3, dtype=np.float32), (3, 1, 1)),
+    )
+    xnp = gnm_oriented.xnp
+    identity = xnp.asarray([0.4], dtype=xnp.float32)
+    expression = xnp.asarray([-0.3], dtype=xnp.float32)
+    rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    with self.subTest('call'):
+      np.testing.assert_allclose(
+          np.asarray(
+              gnm_oriented(identity, expression, rotations, translation)
+          ),
+          np.asarray(
+              gnm_unoriented(identity, expression, rotations, translation)
+          ),
+          atol=1e-6,
+      )
+    with self.subTest('compute_pose_correctives'):
+      np.testing.assert_allclose(
+          np.asarray(gnm_oriented.compute_pose_correctives(rotations)),
+          np.asarray(gnm_unoriented.compute_pose_correctives(rotations)),
+          atol=1e-6,
+      )
+    with self.subTest('vertex_positions_world'):
+      np.testing.assert_allclose(
+          np.asarray(
+              gnm_oriented.vertex_positions_world(
+                  gnm_oriented.template_vertex_positions,
+                  gnm_oriented.template_joint_positions,
+                  rotations,
+                  translation,
+              )
+          ),
+          np.asarray(
+              gnm_unoriented.vertex_positions_world(
+                  gnm_unoriented.template_vertex_positions,
+                  gnm_unoriented.template_joint_positions,
+                  rotations,
+                  translation,
+              )
+          ),
+          atol=1e-6,
+      )
+    with self.subTest('joint_transforms_world'):
+      np.testing.assert_allclose(
+          np.asarray(
+              gnm_oriented.joint_transforms_world(
+                  gnm_oriented.template_joint_positions, rotations, translation
+              )
+          ),
+          np.asarray(
+              gnm_unoriented.joint_transforms_world(
+                  gnm_unoriented.template_joint_positions,
+                  rotations,
+                  translation,
+              )
+          ),
+          atol=1e-6,
+      )
+    with self.subTest('get_posed_joint_transforms'):
+      np.testing.assert_allclose(
+          np.asarray(
+              gnm_oriented.get_posed_joint_transforms(
+                  identity, rotations, translation
+              )
+          ),
+          np.asarray(
+              gnm_unoriented.get_posed_joint_transforms(
+                  identity, rotations, translation
+              )
+          ),
+          atol=1e-6,
+      )
+
+  def test_numpy_model_get_posed_joint_transforms_keeps_jax_backend(self):
+    gnm_bone = _make_bone_aligned_model(_BoneAlignedNumPyGNM)
+    identity_numpy = np.array([0.2], dtype=np.float32)
+    rotations_numpy = np.array(_SAMPLE_ROTATIONS, dtype=np.float32)
+    translation_numpy = np.array(_SAMPLE_TRANSLATION, dtype=np.float32)
+    expected_transforms = gnm_bone.get_posed_joint_transforms(
+        identity_numpy, rotations_numpy, translation_numpy
+    )
+    identity = jnp.asarray(identity_numpy)
+    rotations = jnp.asarray(rotations_numpy)
+    translation = jnp.asarray(translation_numpy)
+
+    transforms = gnm_bone.get_posed_joint_transforms(
+        identity, rotations, translation
+    )
+    jitted_transforms = jax.jit(gnm_bone.get_posed_joint_transforms)(
+        identity, rotations, translation
+    )
+    gradient = jax.grad(
+        lambda joint_rotations: jnp.sum(
+            gnm_bone.get_posed_joint_transforms(
+                identity, joint_rotations, translation
+            )[..., :3, :3]
+        )
+    )(rotations)
+
+    self.assertIsInstance(transforms, jax.Array)
+    self.assertIsInstance(jitted_transforms, jax.Array)
+    np.testing.assert_allclose(
+        np.asarray(transforms), expected_transforms, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(jitted_transforms), expected_transforms, atol=1e-5
+    )
+    self.assertTrue(np.all(np.isfinite(np.asarray(gradient))))
+    self.assertGreater(float(np.abs(np.asarray(gradient)).sum()), 0.0)
+
+  def test_numpy_model_get_posed_joint_transforms_keeps_tensorflow_backend(
+      self,
+  ):
+    gnm_bone = _make_bone_aligned_model(_BoneAlignedNumPyGNM)
+    identity_numpy = np.array([0.2], dtype=np.float32)
+    rotations_numpy = np.array(_SAMPLE_ROTATIONS, dtype=np.float32)
+    translation_numpy = np.array(_SAMPLE_TRANSLATION, dtype=np.float32)
+    expected_transforms = gnm_bone.get_posed_joint_transforms(
+        identity_numpy, rotations_numpy, translation_numpy
+    )
+    identity = tf.constant(identity_numpy)
+    rotations = tf.constant(rotations_numpy)
+    translation = tf.constant(translation_numpy)
+
+    with tf.GradientTape() as tape:
+      tape.watch(rotations)
+      transforms = gnm_bone.get_posed_joint_transforms(
+          identity, rotations, translation
+      )
+      loss = tf.reduce_sum(transforms[..., :3, :3])
+    gradient = tape.gradient(loss, rotations)
+
+    self.assertIsInstance(transforms, tf.Tensor)
+    np.testing.assert_allclose(
+        transforms.numpy(), expected_transforms, atol=1e-5
+    )
+    self.assertIsNotNone(gradient)
+    self.assertTrue(np.all(np.isfinite(gradient.numpy())))
+    self.assertGreater(float(np.abs(gradient.numpy()).sum()), 0.0)
+
+  def test_tensorflow_get_posed_joint_transforms_casts_orientations_dtype(self):
+    gnm_bone = _make_bone_aligned_model(_BoneAlignedTensorFlowGNM)
+    gnm_world = _make_bone_aligned_model(_WorldAlignedTensorFlowGNM)
+    gnm_bone.bone_aligned_template_joint_orientations = tf.cast(
+        gnm_bone.bone_aligned_template_joint_orientations, tf.float64
+    )
+    identity = tf.constant([0.2], dtype=tf.float32)
+    bone_rotations = tf.constant(_SAMPLE_ROTATIONS, dtype=tf.float32)
+    translation = tf.constant(_SAMPLE_TRANSLATION, dtype=tf.float32)
+    world_rotations = gnm_bone.bone_aligned_to_world_aligned_rotations(
+        bone_rotations
+    )
+
+    bone_transforms = gnm_bone.get_posed_joint_transforms(
+        identity, bone_rotations, translation
+    )
+    world_transforms = gnm_world.get_posed_joint_transforms(
+        identity, world_rotations, translation
+    )
+
+    self.assertEqual(bone_transforms.dtype, tf.float32)
+    expected_rotations = (
+        world_transforms.numpy()[..., :3, :3] @ _hand_calculated_orientations()
+    )
+    np.testing.assert_allclose(
+        bone_transforms.numpy()[..., :3, :3], expected_rotations, atol=1e-5
+    )
+
+
+_CONTROL_WEIGHTS = (
+    (1.0, 0.5, 0.2, 0.8, 0.1),
+    (0.0, 0.5, 0.3, 0.2, 0.2),
+    (0.0, 0.0, 0.5, 0.0, 0.7),
+)
+_HELPER_WEIGHTS = (
+    (1.0, 0.5, 0.2, 0.8, 0.1),
+    (0.0, 0.5, 0.3, 0.2, 0.2),
+    (0.0, 0.0, 0.2, 0.0, 0.3),
+    (0.0, 0.0, 0.3, 0.0, 0.4),
+)
+_REPLACEMENT_WEIGHTS = (
+    (0.2, 0.1, 0.6, 0.3, 0.5),
+    (0.3, 0.6, 0.2, 0.5, 0.2),
+    (0.5, 0.3, 0.2, 0.2, 0.3),
+)
+_ConcreteGNMClass = type[
+    gnm_numpy.GNM | gnm_jax.GNM | gnm_tensorflow.GNM | gnm_pytorch.GNM
+]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ShapedWeightsStub:
+  """Minimal non-array stand-in carrying only a `shape` attribute."""
+
+  shape: object
+
+
+def _make_helper_rig(
+    gnm: gnm_xnp.GNM,
+) -> gnm_deformation_rig.DeformationRig:
+  """Builds a one-helper rig on `gnm`'s backend for the 3-joint test model."""
+  return gnm_deformation_rig.DeformationRig(
+      joint_names=('root', 'spine', 'arm', 'arm_twist'),
+      skinning_weights=gnm.xnp.asarray(_HELPER_WEIGHTS, dtype=gnm.xnp.float32),
+      control_joint_indices=[0, 1, 2, 2],
+      twist_driver_indices=[
+          gnm_deformation_rig.NO_TWIST_DRIVER,
+          gnm_deformation_rig.NO_TWIST_DRIVER,
+          gnm_deformation_rig.NO_TWIST_DRIVER,
+          2,
+      ],
+      twist_fractions=[0.0, 0.0, 0.0, 0.5],
+  )
+
+
+class DeformationRigFieldTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_default_rig_is_none_and_data_dict_omits_only_none_rig(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_bone_aligned_model(
+        placeholder_class, orientations=None, with_orientations=False
+    )
+    data_dict = gnm.to_numpy_data_dict()
+    self.assertIsNone(gnm.deformation_rig)
+    self.assertNotIn('deformation_rig', data_dict)
+    self.assertIn('bone_aligned_template_joint_orientations', data_dict)
+    self.assertIsNone(data_dict['bone_aligned_template_joint_orientations'])
+    self.assertIsNone(placeholder_class.from_gnm(gnm).deformation_rig)
+
+    rig = _make_helper_rig(gnm)
+    gnm.set_deformation_rig(rig)
+    with_rig_dict = gnm.to_numpy_data_dict()
+    self.assertIn('deformation_rig', with_rig_dict)
+    self.assertIsNot(with_rig_dict['deformation_rig'], rig)
+
+  @parameterized.named_parameters(
+      ('ndarray', np.zeros((1,), dtype=np.float32)),
+      ('dict', {'joint_names': ('root',)}),
+      ('string', 'not_a_rig'),
+  )
+  def test_from_model_data_rejects_non_deformation_rig(
+      self, bad_rig: object
+  ):
+    with self.assertRaisesRegex(
+        TypeError, 'deformation_rig must be a DeformationRig or None'
+    ):
+      PlaceholderGNM.from_placeholder(deformation_rig=bad_rig)
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_set_replace_and_clear_rig_updates_collapsed_weights(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_bone_aligned_model(placeholder_class)
+    rig = _make_helper_rig(gnm)
+
+    # Set helper rig.
+    gnm.skinning_weights = gnm.xnp.zeros((3, 5), dtype=gnm.xnp.float32)
+    gnm.set_deformation_rig(rig)
+    self.assertIs(gnm.deformation_rig, rig)
+    self.assertIs(enp.get_np_module(gnm.skinning_weights), gnm.xnp)
+    np.testing.assert_allclose(
+        np.asarray(gnm.skinning_weights), _CONTROL_WEIGHTS, atol=1e-6
+    )
+
+    # Replace with a rig without helpers: clears rig and stores new weights.
+    replacement_weights = gnm.xnp.asarray(
+        _REPLACEMENT_WEIGHTS, dtype=gnm.xnp.float32
+    )
+    identity_rig = gnm_deformation_rig.DeformationRig.identity(
+        gnm.joint_names, replacement_weights
+    )
+    gnm.set_deformation_rig(identity_rig)
+    self.assertIsNone(gnm.deformation_rig)
+    self.assertIs(gnm.skinning_weights, replacement_weights)
+    np.testing.assert_allclose(
+        np.asarray(gnm.skinning_weights), _REPLACEMENT_WEIGHTS, atol=1e-6
+    )
+
+    # Clearing when already None keeps existing weights untouched.
+    gnm.set_deformation_rig(None)
+    self.assertIs(gnm.skinning_weights, replacement_weights)
+    np.testing.assert_allclose(
+        np.asarray(gnm.skinning_weights), _REPLACEMENT_WEIGHTS, atol=1e-6
+    )
+
+    # Re-attach helper rig with stale skinning_weights, then clear with None.
+    gnm.set_deformation_rig(rig)
+    gnm.skinning_weights = gnm.xnp.zeros((3, 5), dtype=gnm.xnp.float32)
+    gnm.set_deformation_rig(None)
+    self.assertIsNone(gnm.deformation_rig)
+    np.testing.assert_allclose(
+        np.asarray(gnm.skinning_weights), _CONTROL_WEIGHTS, atol=1e-6
+    )
+
+  def test_pytorch_requires_grad_detaches_only_when_collapsing_helpers(self):
+    gnm = _make_bone_aligned_model(_PlaceholderPyTorchGNM)
+    helper_weights = gnm.xnp.tensor(
+        _HELPER_WEIGHTS, dtype=gnm.xnp.float32, requires_grad=True
+    )
+    helper_rig = dataclasses.replace(
+        _make_helper_rig(gnm), skinning_weights=helper_weights
+    )
+    gnm.set_deformation_rig(helper_rig)
+    self.assertIs(gnm.deformation_rig, helper_rig)
+    self.assertFalse(gnm.skinning_weights.requires_grad)
+    self.assertTrue(helper_weights.requires_grad)
+
+    copied = copy.deepcopy(gnm)
+    self.assertIsNotNone(copied.deformation_rig)
+
+    leaf_weights = gnm.xnp.tensor(
+        _REPLACEMENT_WEIGHTS, dtype=gnm.xnp.float32, requires_grad=True
+    )
+    gnm.deformation_rig = gnm_deformation_rig.DeformationRig.identity(
+        gnm.joint_names, leaf_weights
+    )
+    gnm.set_deformation_rig(None)
+    self.assertIsNone(gnm.deformation_rig)
+    self.assertIs(gnm.skinning_weights, leaf_weights)
+    self.assertTrue(gnm.skinning_weights.requires_grad)
+
+  @parameterized.named_parameters(
+      (
+          'mismatched_control_joints',
+          ('root', 'wrong', 'arm', 'arm_twist'),
+          (0, 1, 2, 2),
+          (-1, -1, -1, 2),
+          (0.0, 0.0, 0.0, 0.5),
+          np.zeros((4, 5), dtype=np.float32),
+          'control joints of deformation_rig must match',
+      ),
+      (
+          'wrong_weights_shape',
+          ('root', 'spine', 'arm', 'arm_twist'),
+          (0, 1, 2, 2),
+          (-1, -1, -1, 2),
+          (0.0, 0.0, 0.0, 0.5),
+          np.zeros((4, 4), dtype=np.float32),
+          'must have shape',
+      ),
+      (
+          'twist_driver_without_helpers',
+          ('root', 'spine', 'arm'),
+          (0, 1, 2),
+          (-1, -1, 2),
+          (0.0, 0.0, 0.5),
+          np.zeros((3, 5), dtype=np.float32),
+          'without helper joints must not have twist drivers',
+      ),
+  )
+  def test_set_deformation_rig_rejects_invalid_value_leaving_model_unchanged(
+      self,
+      joint_names: tuple[str, ...],
+      control_joint_indices: tuple[int, ...],
+      twist_driver_indices: tuple[int, ...],
+      twist_fractions: tuple[float, ...],
+      skinning_weights: npt.NDArray[np.float32],
+      error_regex: str,
+  ):
+    gnm = _make_bone_aligned_model(PlaceholderGNM)
+    original_rig = _make_helper_rig(gnm)
+    gnm.set_deformation_rig(original_rig)
+    original_weights = gnm.skinning_weights
+    bad_rig = gnm_deformation_rig.DeformationRig(
+        joint_names=joint_names,
+        skinning_weights=skinning_weights,
+        control_joint_indices=control_joint_indices,
+        twist_driver_indices=twist_driver_indices,
+        twist_fractions=twist_fractions,
+    )
+
+    with self.assertRaisesRegex(ValueError, error_regex):
+      gnm.set_deformation_rig(bad_rig)
+    self.assertIs(gnm.deformation_rig, original_rig)
+    self.assertIs(gnm.skinning_weights, original_weights)
+
+  @parameterized.named_parameters(
+      ('numpy_model_jax_weights', PlaceholderGNM, _PlaceholderJaxGNM),
+      ('jax_model_tf_weights', _PlaceholderJaxGNM, _PlaceholderTensorFlowGNM),
+      (
+          'tf_model_pytorch_weights',
+          _PlaceholderTensorFlowGNM,
+          _PlaceholderPyTorchGNM,
+      ),
+      ('pytorch_model_numpy_weights', _PlaceholderPyTorchGNM, PlaceholderGNM),
+  )
+  def test_set_deformation_rig_rejects_mismatched_backend_unchanged(
+      self,
+      model_class: _PlaceholderGNMClass,
+      weights_class: _PlaceholderGNMClass,
+  ):
+    gnm = _make_bone_aligned_model(model_class)
+    original_rig = _make_helper_rig(gnm)
+    gnm.set_deformation_rig(original_rig)
+    original_weights = gnm.skinning_weights
+    other_xnp = weights_class._get_np_module()  # pylint: disable=protected-access
+    bad_rig = dataclasses.replace(
+        original_rig,
+        skinning_weights=other_xnp.asarray(
+            _HELPER_WEIGHTS, dtype=other_xnp.float32
+        ),
+    )
+
+    with self.assertRaisesRegex(TypeError, 'same backend as the model'):
+      gnm.set_deformation_rig(bad_rig)
+    self.assertIs(gnm.deformation_rig, original_rig)
+    self.assertIs(gnm.skinning_weights, original_weights)
+
+  def test_set_deformation_rig_rejects_unsupported_weights_and_invalid_clear(
+      self,
+  ):
+    gnm = _make_bone_aligned_model(PlaceholderGNM)
+    original_rig = _make_helper_rig(gnm)
+    gnm.set_deformation_rig(original_rig)
+    original_weights = gnm.skinning_weights
+
+    # Deliberately unsupported objects to exercise the backend check.
+    bad_backend_rig = dataclasses.replace(
+        original_rig, skinning_weights=_ShapedWeightsStub((4, 5))
+    )
+    with self.assertRaises(TypeError):
+      gnm.set_deformation_rig(bad_backend_rig)
+    self.assertIs(gnm.deformation_rig, original_rig)
+    self.assertIs(gnm.skinning_weights, original_weights)
+
+    unshaped_rig = gnm_deformation_rig.DeformationRig.identity(
+        gnm.joint_names, object()
+    )
+    with self.assertRaises(TypeError):
+      gnm.set_deformation_rig(unshaped_rig)
+    self.assertIs(gnm.deformation_rig, original_rig)
+    self.assertIs(gnm.skinning_weights, original_weights)
+
+    # Clearing validates a directly-assigned invalid rig before mutating.
+    bad_shape_rig = dataclasses.replace(
+        original_rig, skinning_weights=np.zeros((4, 4), dtype=np.float32)
+    )
+    gnm.deformation_rig = bad_shape_rig
+    with self.assertRaisesRegex(ValueError, 'must have shape'):
+      gnm.set_deformation_rig(None)
+    self.assertIs(gnm.deformation_rig, bad_shape_rig)
+    self.assertIs(gnm.skinning_weights, original_weights)
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_to_numpy_data_dict_emits_numpy_rig_only_when_helpers_set(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_bone_aligned_model(placeholder_class)
+    rig = _make_helper_rig(gnm)
+    gnm.set_deformation_rig(rig)
+    gnm.skinning_weights = gnm.xnp.zeros((3, 5), dtype=gnm.xnp.float32)
+
+    data_dict = gnm.to_numpy_data_dict()
+    exported_rig = data_dict['deformation_rig']
+    self.assertIsInstance(exported_rig, gnm_deformation_rig.DeformationRig)
+    self.assertIsInstance(exported_rig.skinning_weights, np.ndarray)
+    self.assertEqual(exported_rig.skinning_weights.dtype, np.float32)
+    self.assertTrue(exported_rig.skinning_weights.flags.owndata)
+    np.testing.assert_array_equal(
+        exported_rig.skinning_weights,
+        np.array(_HELPER_WEIGHTS, dtype=np.float32),
+    )
+    np.testing.assert_allclose(
+        data_dict['skinning_weights'], _CONTROL_WEIGHTS, atol=1e-6
+    )
+
+    # Mutating the exported dict does not affect the model.
+    exported_rig.skinning_weights[...] = -9.0
+    self.assertIs(gnm.deformation_rig, rig)
+    np.testing.assert_array_equal(
+        np.asarray(rig.skinning_weights),
+        np.array(_HELPER_WEIGHTS, dtype=np.float32),
+    )
+
+    # Directly-assigned rig without helpers updates weights and omits the key.
+    gnm.deformation_rig = gnm_deformation_rig.DeformationRig.identity(
+        gnm.joint_names,
+        gnm.xnp.asarray(_REPLACEMENT_WEIGHTS, dtype=gnm.xnp.float32),
+    )
+    no_helper_dict = gnm.to_numpy_data_dict()
+    self.assertNotIn('deformation_rig', no_helper_dict)
+    np.testing.assert_array_equal(
+        no_helper_dict['skinning_weights'],
+        np.array(_REPLACEMENT_WEIGHTS, dtype=np.float32),
+    )
+
+  @parameterized.named_parameters(
+      ('numpy_to_jax', PlaceholderGNM, gnm_jax.GNM),
+      ('jax_to_tensorflow', _PlaceholderJaxGNM, gnm_tensorflow.GNM),
+      ('tensorflow_to_pytorch', _PlaceholderTensorFlowGNM, gnm_pytorch.GNM),
+      ('pytorch_to_numpy', _PlaceholderPyTorchGNM, gnm_numpy.GNM),
+  )
+  def test_from_gnm_preserves_rig_across_backends(
+      self,
+      source_class: _PlaceholderGNMClass,
+      target_class: _ConcreteGNMClass,
+  ):
+    source = _make_bone_aligned_model(source_class)
+    source.set_deformation_rig(_make_helper_rig(source))
+
+    converted = target_class.from_gnm(source)
+
+    converted_rig = converted.deformation_rig
+    self.assertIsNotNone(converted_rig)
+    self.assertIs(
+        enp.get_np_module(converted_rig.skinning_weights),
+        converted.xnp,
+    )
+    np.testing.assert_allclose(
+        np.asarray(converted_rig.skinning_weights),
+        _HELPER_WEIGHTS,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(converted.skinning_weights), _CONTROL_WEIGHTS, atol=1e-6
+    )
+
+  def test_from_model_data_converts_helper_rig_and_refreshes_weights(self):
+    source = _make_bone_aligned_model(PlaceholderGNM)
+    model_data = source.to_numpy_data_dict()
+    model_data['skinning_weights'] = np.zeros((3, 5), dtype=np.float32)
+    model_data['deformation_rig'] = _make_helper_rig(source)
+
+    jax_gnm = gnm_jax.GNM._from_model_data(  # pylint: disable=protected-access
+        model_data
+    )
+
+    jax_rig = jax_gnm.deformation_rig
+    self.assertIsNotNone(jax_rig)
+    self.assertIs(enp.get_np_module(jax_rig.skinning_weights), jax_gnm.xnp)
+    self.assertEqual(jax_rig.skinning_weights.dtype, jax_gnm.xnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(jax_rig.skinning_weights), _HELPER_WEIGHTS, atol=1e-6
+    )
+    self.assertIs(enp.get_np_module(jax_gnm.skinning_weights), jax_gnm.xnp)
+    np.testing.assert_allclose(
+        np.asarray(jax_gnm.skinning_weights), _CONTROL_WEIGHTS, atol=1e-6
+    )
+
+  def test_from_model_data_normalizes_identity_rig_to_none(self):
+    source = _make_bone_aligned_model(PlaceholderGNM)
+    model_data = source.to_numpy_data_dict()
+    model_data['skinning_weights'] = np.zeros((3, 5), dtype=np.float32)
+    model_data['deformation_rig'] = gnm_deformation_rig.DeformationRig.identity(
+        source.joint_names,
+        np.array(_REPLACEMENT_WEIGHTS, dtype=np.float32),
+    )
+
+    jax_gnm = gnm_jax.GNM._from_model_data(  # pylint: disable=protected-access
+        model_data
+    )
+
+    self.assertIsNone(jax_gnm.deformation_rig)
+    self.assertIs(enp.get_np_module(jax_gnm.skinning_weights), jax_gnm.xnp)
+    np.testing.assert_allclose(
+        np.asarray(jax_gnm.skinning_weights), _REPLACEMENT_WEIGHTS, atol=1e-6
+    )
+
+  def test_from_model_data_rejects_invalid_deformation_rig(self):
+    source = _make_bone_aligned_model(PlaceholderGNM)
+    model_data = source.to_numpy_data_dict()
+    model_data['deformation_rig'] = dataclasses.replace(
+        _make_helper_rig(source),
+        skinning_weights=np.zeros((4, 4), dtype=np.float32),
+    )
+
+    with self.assertRaisesRegex(ValueError, 'must have shape'):
+      gnm_numpy.GNM._from_model_data(  # pylint: disable=protected-access
+          model_data
+      )
+
+  def test_pytorch_from_gnm_detaches_requires_grad_helper_rig(self):
+    source = _make_bone_aligned_model(_PlaceholderPyTorchGNM)
+    rig_weights = source.xnp.tensor(
+        _HELPER_WEIGHTS, dtype=source.xnp.float32, requires_grad=True
+    )
+    source.set_deformation_rig(
+        dataclasses.replace(
+            _make_helper_rig(source), skinning_weights=rig_weights
+        )
+    )
+
+    converted = gnm_pytorch.GNM.from_gnm(source)
+
+    converted_rig = converted.deformation_rig
+    self.assertIsNotNone(converted_rig)
+    self.assertFalse(converted_rig.skinning_weights.requires_grad)
+    self.assertFalse(converted.skinning_weights.requires_grad)
+    np.testing.assert_allclose(
+        np.asarray(converted.skinning_weights), _CONTROL_WEIGHTS, atol=1e-6
+    )
+    self.assertIs(
+        converted.get_buffer('skinning_weights'), converted.skinning_weights
+    )
+    self.assertTrue(rig_weights.requires_grad)
+
+  def test_from_gnm_numpy_does_not_share_rig_memory(self):
+    source = _make_bone_aligned_model(PlaceholderGNM)
+    source_rig = _make_helper_rig(source)
+    source.set_deformation_rig(source_rig)
+
+    converted = gnm_numpy.GNM.from_gnm(source)
+
+    converted_rig = converted.deformation_rig
+    self.assertIsNotNone(converted_rig)
+    converted_rig.skinning_weights[...] = -5.0
+    np.testing.assert_array_equal(
+        source_rig.skinning_weights,
+        np.array(_HELPER_WEIGHTS, dtype=np.float32),
+    )
+
+
+_QUARTER_TURN = np.pi / 2.0
+_SQRT_HALF = float(np.sqrt(0.5))
+
+# Maps bone-aligned axes (x, y, z) to world axes (y, z, x), so the bone axis
+# (third column) of every joint is the world +x axis.
+_X_BONE_AXIS_ORIENTATION = (
+    (0.0, 0.0, 1.0),
+    (1.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0),
+)
+
+# 6 deformation joints x 6 vertices: v0->root (0), v1->upper (1),
+# v2->upper_twist (4), v3->lower (2), v4->lower_twist (5), v5->end (3).
+_HAND_CALCULATED_RIG_WEIGHTS = (
+    (1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+    (0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+)
+_HAND_CALCULATED_COLLAPSED_WEIGHTS = (
+    (1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    (0.0, 1.0, 1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+    (0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+)
+
+
+def _backend_case_product(
+    cases: Sequence[tuple[object, ...]],
+    backends: Sequence[
+        tuple[str, _PlaceholderGNMClass]
+    ] = _PLACEHOLDER_BACKENDS,
+) -> tuple[tuple[object, ...], ...]:
+  """Cross-products `backends` with named test cases."""
+  return tuple(
+      (f'{backend_name}_{case[0]}', placeholder_class, *case[1:])
+      for (backend_name, placeholder_class), case in itertools.product(
+          backends, cases
+      )
+  )
+
+
+def _world_aligned_case_product(
+    cases: Sequence[tuple[object, ...]],
+) -> tuple[tuple[object, ...], ...]:
+  """Cross-products `_WORLD_ALIGNED_BACKENDS` with named test cases."""
+  return _backend_case_product(cases, _WORLD_ALIGNED_BACKENDS)
+
+
+def _make_hand_calculated_helper_gnm(
+    placeholder_class: _PlaceholderGNMClass,
+) -> gnm_xnp.GNM:
+  """Builds a 4-joint, 6-vertex model with self-driven and child-driven helpers.
+
+  Control joints lie along the world +x axis:
+    root (x=0) -> upper (x=1) -> lower (x=3) -> end (x=5).
+  Helper `upper_twist` follows `upper` and is driven by `upper` (fraction 0.5).
+  Helper `lower_twist` follows `lower` and is driven by `end` (fraction 0.5).
+  Each vertex has weight 1.0 on a single deformation joint:
+    v0 -> root, v1 -> upper, v2 -> upper_twist,
+    v3 -> lower, v4 -> lower_twist, v5 -> end.
+
+  Args:
+    placeholder_class: Concrete placeholder GNM subclass to instantiate.
+
+  Returns:
+    A synthetic model with the 6-joint deformation rig attached.
+  """
+  joint_names = ['root', 'upper', 'lower', 'end']
+  gnm = placeholder_class.from_placeholder(
+      template_vertex_positions=np.array(
+          [
+              [0.5, 1.0, 0.0],
+              [1.2, 1.0, 0.0],
+              [2.0, 1.0, 0.0],
+              [3.2, 1.0, 0.0],
+              [4.0, 1.0, 0.0],
+              [5.5, 1.0, 0.0],
+          ],
+          dtype=np.float32,
+      ),
+      template_joint_positions=np.array(
+          [
+              [0.0, 0.0, 0.0],
+              [1.0, 0.0, 0.0],
+              [3.0, 0.0, 0.0],
+              [5.0, 0.0, 0.0],
+          ],
+          dtype=np.float32,
+      ),
+      vertex_identity_basis=np.zeros((1, 6, 3), dtype=np.float32),
+      joint_identity_basis=np.zeros((1, 4, 3), dtype=np.float32),
+      expression_basis=np.zeros((1, 6, 3), dtype=np.float32),
+      joint_names=joint_names,
+      joint_parent_indices=np.array([0, 0, 1, 2], dtype=np.int32),
+      skinning_weights=np.array(
+          _HAND_CALCULATED_COLLAPSED_WEIGHTS, dtype=np.float32
+      ),
+      quads=np.array([[0, 1, 2, 3], [2, 3, 4, 5]], dtype=np.int32),
+      triangles=np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32),
+      quad_uvs=np.full((2, 4, 2), 0.25, dtype=np.float32),
+      triangle_uvs=np.full((2, 3, 2), 0.25, dtype=np.float32),
+      mirror_indices=np.arange(6, dtype=np.int32),
+      joint_regressor=np.zeros((4, 6), dtype=np.float32),
+      pose_correctives_regressor=np.zeros((4 * 9, 6 * 3), dtype=np.float32),
+      bone_aligned_template_joint_orientations=np.tile(
+          np.array(_X_BONE_AXIS_ORIENTATION, dtype=np.float32), (4, 1, 1)
+      ),
+      vertex_groups=np.ones((1, 6), dtype=np.float32),
+      vertex_group_names=['body'],
+  )
+  gnm.set_deformation_rig(
+      gnm_deformation_rig.DeformationRig(
+          joint_names=(*joint_names, 'upper_twist', 'lower_twist'),
+          skinning_weights=gnm.xnp.asarray(
+              _HAND_CALCULATED_RIG_WEIGHTS, dtype=gnm.xnp.float32
+          ),
+          control_joint_indices=(0, 1, 2, 3, 1, 2),
+          twist_driver_indices=(
+              gnm_deformation_rig.NO_TWIST_DRIVER,
+              1,
+              gnm_deformation_rig.NO_TWIST_DRIVER,
+              gnm_deformation_rig.NO_TWIST_DRIVER,
+              1,
+              3,
+          ),
+          twist_fractions=(0.0, 0.0, 0.0, 0.0, 0.5, 0.5),
+      )
+  )
+  return gnm
+
+
+class DeformationRigPosingTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(*_WORLD_ALIGNED_BACKENDS)
+  def test_without_rig_matches_linear_blend_skinning(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_bone_aligned_model(placeholder_class)
+    rotations = gnm.xnp.asarray(_SAMPLE_ROTATIONS, dtype=gnm.xnp.float32)
+    translation = gnm.xnp.asarray(_SAMPLE_TRANSLATION, dtype=gnm.xnp.float32)
+
+    actual = gnm.vertex_positions_world(
+        gnm.template_vertex_positions,
+        gnm.template_joint_positions,
+        rotations,
+        translation,
+    )
+    expected = gnm_common.linear_blend_skinning(
+        local_vertices=gnm.template_vertex_positions,
+        joint_positions=gnm.template_joint_positions,
+        rotations=rotations,
+        translation=translation,
+        skinning_weights=gnm.skinning_weights,
+        joint_parent_indices=gnm.joint_parent_indices,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(actual), np.asarray(expected), rtol=0.0, atol=1e-6
+    )
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_helper_rig_without_twist_matches_collapsed_model(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_bone_aligned_model(placeholder_class)
+    gnm.set_deformation_rig(_make_helper_rig(gnm).without_twist())
+    collapsed = _make_bone_aligned_model(placeholder_class)
+    collapsed.skinning_weights = collapsed.xnp.asarray(
+        _CONTROL_WEIGHTS, dtype=collapsed.xnp.float32
+    )
+    rotations = gnm.xnp.asarray(_SAMPLE_ROTATIONS, dtype=gnm.xnp.float32)
+    translation = gnm.xnp.asarray(_SAMPLE_TRANSLATION, dtype=gnm.xnp.float32)
+
+    actual = gnm.vertex_positions_world(
+        gnm.template_vertex_positions,
+        gnm.template_joint_positions,
+        rotations,
+        translation,
+    )
+    expected = collapsed.vertex_positions_world(
+        collapsed.template_vertex_positions,
+        collapsed.template_joint_positions,
+        rotations,
+        translation,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(actual), np.asarray(expected), rtol=0.0, atol=1e-6
+    )
+
+  @parameterized.named_parameters(
+      *_world_aligned_case_product((
+          (
+              # Self-driven helper (`upper_twist` follows `upper`, driven by
+              # `upper`, f=0.5). Quarter-turn twist of `upper` about +x:
+              # `upper` cancels twist -> 0 deg; `upper_twist` gets +45 deg ->
+              # v2=[2.0, sqrt(0.5), sqrt(0.5)]; descendants inherit +90 deg.
+              'self_driven_twist',
+              1,
+              (
+                  (0.5, 1.0, 0.0),
+                  (1.2, 1.0, 0.0),
+                  (2.0, _SQRT_HALF, _SQRT_HALF),
+                  (3.2, 0.0, 1.0),
+                  (4.0, 0.0, 1.0),
+                  (5.5, 0.0, 1.0),
+              ),
+          ),
+          (
+              # Child-driven helper (`lower_twist` follows `lower`, driven by
+              # `end`, f=0.5). Quarter-turn twist of `end` about +x:
+              # `lower` stays at 0 deg; `lower_twist` gets +45 deg ->
+              # v4=[4.0, sqrt(0.5), sqrt(0.5)]; `end` gets +90 deg.
+              'child_driven_twist',
+              3,
+              (
+                  (0.5, 1.0, 0.0),
+                  (1.2, 1.0, 0.0),
+                  (2.0, 1.0, 0.0),
+                  (3.2, 1.0, 0.0),
+                  (4.0, _SQRT_HALF, _SQRT_HALF),
+                  (5.5, 0.0, 1.0),
+              ),
+          ),
+      ))
+  )
+  def test_twist_helper_matches_hand_calculated_vertices(
+      self,
+      placeholder_class: _PlaceholderGNMClass,
+      twisted_joint_index: int,
+      expected_local_vertices: tuple[tuple[float, float, float], ...],
+  ):
+    gnm = _make_hand_calculated_helper_gnm(placeholder_class)
+    translation_numpy = np.array([0.25, -0.5, 1.0], dtype=np.float32)
+    translation = gnm.xnp.asarray(translation_numpy, dtype=gnm.xnp.float32)
+    world_rotations_numpy = np.zeros((4, 3), dtype=np.float32)
+    world_rotations_numpy[twisted_joint_index] = [_QUARTER_TURN, 0.0, 0.0]
+    world_rotations = gnm.xnp.asarray(
+        world_rotations_numpy, dtype=gnm.xnp.float32
+    )
+    expected = (
+        np.array(expected_local_vertices, dtype=np.float32) + translation_numpy
+    )
+
+    actual = gnm.vertex_positions_world(
+        gnm.template_vertex_positions,
+        gnm.template_joint_positions,
+        world_rotations,
+        translation,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(actual), expected, rtol=0.0, atol=1e-6
+    )
+
+  @parameterized.named_parameters(*_PLACEHOLDER_BACKENDS)
+  def test_apply_linear_blend_skinning_uses_deformation_rig(
+      self, placeholder_class: _PlaceholderGNMClass
+  ):
+    gnm = _make_bone_aligned_model(placeholder_class)
+    gnm.set_deformation_rig(_make_helper_rig(gnm))
+    collapsed = _make_bone_aligned_model(placeholder_class)
+    collapsed.skinning_weights = collapsed.xnp.asarray(
+        _CONTROL_WEIGHTS, dtype=collapsed.xnp.float32
+    )
+    rotations = gnm.xnp.asarray(_SAMPLE_ROTATIONS, dtype=gnm.xnp.float32)
+    translation = gnm.xnp.asarray(_SAMPLE_TRANSLATION, dtype=gnm.xnp.float32)
+
+    alias_vertices = gnm.apply_linear_blend_skinning(
+        gnm.template_vertex_positions,
+        gnm.template_joint_positions,
+        rotations,
+        translation,
+    )
+    direct_vertices = gnm.vertex_positions_world(
+        gnm.template_vertex_positions,
+        gnm.template_joint_positions,
+        rotations,
+        translation,
+    )
+    collapsed_vertices = collapsed.vertex_positions_world(
+        collapsed.template_vertex_positions,
+        collapsed.template_joint_positions,
+        rotations,
+        translation,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(alias_vertices),
+        np.asarray(direct_vertices),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    self.assertFalse(
+        np.allclose(
+            np.asarray(alias_vertices),
+            np.asarray(collapsed_vertices),
+            atol=1e-2,
+        )
+    )
+
+  @parameterized.named_parameters(*_BONE_ALIGNED_BACKEND_PAIRS)
+  def test_bone_aligned_model_with_rig_converts_rotations_once(
+      self,
+      world_class: _PlaceholderGNMClass,
+      bone_class: _PlaceholderGNMClass,
+  ):
+    gnm_world = _make_bone_aligned_model(world_class)
+    gnm_world.set_deformation_rig(_make_helper_rig(gnm_world))
+    gnm_bone = _make_bone_aligned_model(bone_class)
+    gnm_bone.set_deformation_rig(_make_helper_rig(gnm_bone))
+    xnp = gnm_bone.xnp
+    bone_rotations = xnp.asarray(_SAMPLE_ROTATIONS, dtype=xnp.float32)
+    world_rotations = gnm_bone.bone_aligned_to_world_aligned_rotations(
+        bone_rotations
+    )
+    translation = xnp.asarray(_SAMPLE_TRANSLATION, dtype=xnp.float32)
+
+    bone_vertices = gnm_bone.vertex_positions_world(
+        gnm_bone.template_vertex_positions,
+        gnm_bone.template_joint_positions,
+        bone_rotations,
+        translation,
+    )
+    expected_vertices = gnm_world.vertex_positions_world(
+        gnm_world.template_vertex_positions,
+        gnm_world.template_joint_positions,
+        world_rotations,
+        translation,
+    )
+    unconverted_vertices = gnm_world.vertex_positions_world(
+        gnm_world.template_vertex_positions,
+        gnm_world.template_joint_positions,
+        bone_rotations,
+        translation,
+    )
+    bone_posed_vertices = gnm_bone(
+        rotations=bone_rotations, translation=translation
+    )
+    expected_posed_vertices = gnm_world(
+        rotations=world_rotations, translation=translation
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(bone_vertices), np.asarray(expected_vertices), atol=1e-5
+    )
+    self.assertFalse(
+        np.allclose(
+            np.asarray(bone_vertices),
+            np.asarray(unconverted_vertices),
+            atol=1e-3,
+        )
+    )
+    np.testing.assert_allclose(
+        np.asarray(bone_posed_vertices),
+        np.asarray(expected_posed_vertices),
+        atol=1e-5,
+    )
+
+  def test_vertex_positions_world_rejects_mismatched_control_joints(self):
+    gnm = _make_bone_aligned_model(PlaceholderGNM)
+    gnm.deformation_rig = gnm_deformation_rig.DeformationRig(
+        joint_names=('root', 'spine', 'spine_twist'),
+        skinning_weights=np.zeros((3, 5), dtype=np.float32),
+        control_joint_indices=(0, 1, 1),
+        twist_driver_indices=(
+            gnm_deformation_rig.NO_TWIST_DRIVER,
+            gnm_deformation_rig.NO_TWIST_DRIVER,
+            1,
+        ),
+        twist_fractions=(0.0, 0.0, 0.5),
+    )
+
+    with self.assertRaisesRegex(ValueError, 'control joints'):
+      gnm.vertex_positions_world(
+          gnm.template_vertex_positions,
+          gnm.template_joint_positions,
+          np.asarray(_SAMPLE_ROTATIONS, dtype=np.float32),
+          np.asarray(_SAMPLE_TRANSLATION, dtype=np.float32),
+      )
+
+  def test_vertex_positions_world_rejects_twist_without_orientations(self):
+    gnm = _make_bone_aligned_model(
+        PlaceholderGNM, orientations=None, with_orientations=False
+    )
+    gnm.set_deformation_rig(_make_helper_rig(gnm))
+
+    with self.assertRaisesRegex(
+        ValueError, 'bone_aligned_template_joint_orientations is required'
+    ):
+      gnm.vertex_positions_world(
+          gnm.template_vertex_positions,
+          gnm.template_joint_positions,
+          np.asarray(_SAMPLE_ROTATIONS, dtype=np.float32),
+          np.asarray(_SAMPLE_TRANSLATION, dtype=np.float32),
       )
 
 
